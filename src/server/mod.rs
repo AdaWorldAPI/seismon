@@ -1706,8 +1706,8 @@ pub mod systems {
             .get_resource::<Session>()
             .is_some_and(|session| skip_protocol(world, session.server));
 
-        let mut out_packet = ServerMessageBuf::new();
         for (client_id, payload) in messages {
+            let mut out_packet = ServerMessageBuf::new();
             for cmd in payload.decode(protocol, skip_protocol) {
                 match cmd {
                     ClientCmd::StringCmd { cmd } => {
@@ -1761,19 +1761,17 @@ pub mod systems {
                     }
                 }
             }
-        }
 
-        if !out_packet.is_empty()
-            && let Some(session) = world.get_resource::<Session>()
-        {
-            // TODO: Should not hard-code client id 0: replies should go to the client that sent
-            //       the command (needs multi-client support).
-            let payload = server_payload(world, session.server, out_packet);
-            world.write_message(ServerMessage {
-                client_id: 0,
-                kind: MessageKind::Reliable,
-                payload,
-            });
+            if !out_packet.is_empty()
+                && let Some(session) = world.get_resource::<Session>()
+            {
+                let payload = server_payload(world, session.server, out_packet);
+                world.write_message(ServerMessage {
+                    client_id,
+                    kind: MessageKind::Reliable,
+                    payload,
+                });
+            }
         }
     }
 
@@ -2237,6 +2235,13 @@ pub mod systems {
             };
             let sent_baseline = &mut *spare_baseline;
 
+            // What the other clients have a baseline for. This client gets the same ones, as every
+            // client's updates are relative to the one that is stored.
+            let shared_baselines = active_clients(world)
+                .filter(|&(slot, ..)| slot != client_id)
+                .map(|(_, _, active)| (*active.sent_baseline).clone())
+                .collect::<ArrayVec<BitSet, 8>>();
+
             let mut ctx = ServerCtx::new(world);
 
             // Reliable messages are kept until they are sent.
@@ -2257,11 +2262,14 @@ pub mod systems {
                 if ctx.is_networked(entity)
                     && let Some(state) = ctx.entity_state(entity)
                 {
-                    packet.push(state.spawn_baseline(edict as _));
-                    // TODO: This is leftover from when we had `new_entities`, we need to
-                    // reimplement it properly since this will break if we have multiple clients.
+                    let shared = shared_baselines.iter().any(|sent| sent.contains(edict as usize));
                     if let Some(mut baseline) = ctx.world.get_mut::<qc::fields::Baseline>(entity) {
-                        baseline.0 = state;
+                        if !shared {
+                            baseline.0 = state;
+                        }
+                        packet.push(baseline.0.spawn_baseline(edict as _));
+                    } else {
+                        packet.push(state.spawn_baseline(edict as _));
                     }
                     sent_baseline.insert(edict as usize);
                 }
