@@ -6,7 +6,8 @@ use std::io;
 
 use bevy_math::Vec3;
 use byteorder::{LittleEndian, ReadBytesExt};
-use seismon_utils::{QAngles, QString};
+use seismon_net::QAngles;
+use seismon_qstr::QString;
 
 use crate::NqVariant;
 
@@ -134,7 +135,7 @@ pub(crate) fn write_angle16(out: &mut Vec<u8>, angle: f32) {
 }
 
 pub(crate) fn read_string(reader: Reader) -> io::Result<QString> {
-    seismon_utils::read_cstring(reader)
+    seismon_qstr::read_cstring(reader)
 }
 
 pub(crate) fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -187,7 +188,7 @@ pub(crate) fn sat_i16(v: i32) -> i16 {
 
 /// Equivalent to `ENTALPHA_ENCODE`, for an alpha that isn't the default.
 pub(crate) fn encode_alpha(alpha: f32) -> u8 {
-    (alpha * 254.0 + 1.0).clamp(1.0, 255.0).round() as u8
+    seismon_net::alpha_to_byte(alpha)
 }
 
 /// Equivalent to `ENTALPHA_DECODE`.

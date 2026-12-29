@@ -15,15 +15,14 @@
 mod common;
 
 use bevy::prelude::*;
-use bevy_mod_scripting::asset::ScriptAsset;
-use bevy_mod_scripting_qcvm::{QcEntity, QcOwnedBy, QcVmEntities};
-use common::{MAX_LOAD_FRAMES, TestApp, build_app, quake_dir};
+use bevy_qcvm_scripting::{QcEntity, QcOwnedBy, QcProgs, QcVmEntities, qcvm::Backend};
+use common::{MAX_LOAD_FRAMES, TestApp, build_app_with_setup, quake_dir};
 use seismon::{
     client::csqc::{
         self, Csqc, CsqcMode, call_entry, draw::CsqcDrawList, hooks::CsqcCommands, scene::CsqcScene,
     },
-    common::{
-        qc::{QcStorage, QcValue},
+    qc::{
+        QcStorage, QcValue,
         script::{self, ScriptSchema},
     },
     server::qc::{edict::EdictTable, fields::QcTables},
@@ -47,16 +46,16 @@ fn load_map(app: &mut TestApp, map: &str) {
 /// Loads id1's `progs.dat` as CSQC, as `advance_csqc_load` would (other than checking which entry
 /// points it defines).
 fn load_csqc(app: &mut App) -> Entity {
-    let handle: Handle<ScriptAsset> = app.world().resource::<AssetServer>().load("progs.dat");
+    let handle: Handle<QcProgs> = app.world().resource::<AssetServer>().load("progs.dat");
     for frame in 0.. {
         assert!(frame < MAX_LOAD_FRAMES, "progs.dat didn't load");
-        if app.world().resource::<Assets<ScriptAsset>>().contains(&handle) {
+        if app.world().resource::<Assets<QcProgs>>().contains(&handle) {
             break;
         }
         app.update();
     }
 
-    let worldspawn = script::qc::spawn_vm(app.world_mut(), handle, csqc::vm_config(), QcEntity);
+    let worldspawn = script::qc::spawn_vm(app.world_mut(), handle, csqc::vm_config(Backend::Jit), QcEntity);
 
     let schema = (0..)
         .find_map(|frame| {
@@ -82,8 +81,7 @@ fn csqc_entities(world: &World, worldspawn: Entity) -> Vec<Entity> {
 #[test]
 #[ignore = "needs the Quake data"]
 fn csqc_and_server_vms_are_separate() {
-    let mut app = build_app(quake_dir());
-    csqc::register_builtins(app.world_mut());
+    let mut app = build_app_with_setup(quake_dir(), csqc::register_builtins);
     app.init_resource::<CsqcDrawList>()
         .init_resource::<CsqcScene>()
         .init_resource::<CsqcCommands>()

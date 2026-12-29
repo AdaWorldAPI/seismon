@@ -1,18 +1,17 @@
+use crate::model::ModelFlags;
 use bevy_app::{Plugin, PostUpdate, Update};
-use bevy_asset::{
-    Asset, AssetApp, AssetEvent, AssetId, AssetLoader, Assets, Handle, RenderAssetUsages,
-};
+use bevy_asset::{Asset, AssetApp, AssetId, AssetLoader, Assets, Handle, RenderAssetUsages};
+use bevy_color::LinearRgba;
 use bevy_ecs::{
-    change_detection::{DetectChanges as _, DetectChangesMut as _, Mut},
+    change_detection::{DetectChangesMut as _, Mut},
     component::Component,
     entity::Entity,
     hierarchy::{ChildOf, Children},
-    message::MessageReader,
-    query::{Added, Changed, Has, With, Without},
+    query::{Added, Changed, With, Without},
     reflect::{ReflectComponent, ReflectResource},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Commands, EntityCommand, Local, ParamSet, Query, Res, ResMut},
+    system::{Commands, EntityCommand, Local, ParamSet, Query, Res},
     world::{EntityWorldMut, World},
 };
 use bevy_image::Image;
@@ -25,9 +24,9 @@ use bevy_math::{Rect, UVec2, Vec3};
 use bevy_mesh::{Mesh, Mesh3d, MeshTag};
 use bevy_open_vat::{
     asset::RemapInfo,
-    data::{VatAnimator, VatBlendData, VatInstanceData, VatMaterialReady},
-    material::{OpenVatExtension, VatStandardMaterial},
-    plugin::OpenVatPlugin,
+    data::{VatAnimator, VatInstanceData, VatMaterialReady},
+    material::OpenVatExtension,
+    plugin::{OpenVatPlugin, VatSystems},
 };
 use bevy_pbr::{ExtendedMaterial, Lightmap, StandardMaterial};
 use bevy_reflect::Reflect;
@@ -38,12 +37,13 @@ use bevy_render::{
 use bevy_tasks::ConditionalSendFuture;
 use bevy_transform::components::Transform;
 use bevy_world_serialization::WorldAsset;
-use seismon_utils::model::ModelFlags;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt as _, Snafu};
 use std::{collections::HashSet, io};
 
 pub use qbsp::Palette;
+
+pub use bevy_open_vat::{blend::VatFadingFrom, material::VatStandardMaterial};
 
 pub use crate::anim::{MdlAnimPlayer, MdlInterpolation, MdlNoLerp};
 
@@ -54,6 +54,7 @@ use crate::{
 };
 
 pub mod anim;
+pub mod model;
 pub mod read;
 pub mod vat;
 
@@ -87,16 +88,10 @@ impl Plugin for MdlPlugin {
             .register_asset_loader(MdlLoader::default())
             .add_systems(
                 PostUpdate,
-                (
-                    propagate_mdl_settings,
-                    sync_mdl_blend_shaders,
-                    setup_mdl_vats,
-                    update_mdls,
-                    anim::animate_mdl_poses,
-                )
+                (propagate_mdl_settings, setup_mdl_vats, update_mdls, anim::animate_mdl_poses)
                     .chain()
                     // Clip changes must be written to the instance buffers this frame.
-                    .before(bevy_open_vat::system::update_instance_data),
+                    .before(VatSystems),
             )
             // In `Update` so that the meshes are re-specialised in this frame's `PostUpdate`.
             .add_systems(Update, apply_flat_lighting);
@@ -303,9 +298,6 @@ pub struct Mdl {
     frames: Vec<MdlFrameInfo>,
     transform: Transform,
     textures: Vec<Handle<GenericMaterial>>,
-    /// Every VAT material of the model (all skins and skin animation frames), so that they can
-    /// be switched to the blend shader together.
-    materials: Vec<Handle<VatStandardMaterial>>,
     frame_anims: Vec<MdlFrameAnim>,
     flags: HashSet<MdlFlag>,
     mesh: Handle<Mesh>,
@@ -345,6 +337,85 @@ pub fn fullbright_fraction(indices: &[u8]) -> f32 {
 
     let fullbright = indices.iter().filter(|&&i| i >= FIRST_FULLBRIGHT_INDEX).count();
     fullbright as f32 / indices.len() as f32
+}
+
+/// A palette-indexed texture split into its lit and fullbright parts, like FitzQuake's
+/// `TEXPREF_NOBRIGHT` and `TEXPREF_FULLBRIGHT` textures.
+pub struct PaletteLayers {
+    /// The texture with its fullbright texels black, to be lit as usual.
+    pub base: Image,
+    /// Only the fullbright texels, with every other texel black, or `None` if the texture has no
+    /// fullbright texels. See [`apply_fullbrights`].
+    pub glow: Option<Image>,
+}
+
+/// Converts palette-indexed texture data into a [`PaletteLayers`].
+///
+/// Texels with the `transparent` index are fully transparent in both images, and aren't
+/// fullbright even if the index is in the fullbright range (e.g. 255 in `{` textures). Both
+/// images are sRGB, like the lit textures they're drawn with.
+pub fn palette_layers(
+    indices: &[u8],
+    width: u32,
+    height: u32,
+    palette: &Palette,
+    transparent: Option<u8>,
+) -> PaletteLayers {
+    const BLACK: [u8; 4] = [0, 0, 0, 0xff];
+
+    let mut base = Vec::with_capacity(indices.len() * 4);
+    let mut glow = Vec::with_capacity(indices.len() * 4);
+    let mut any_fullbright = false;
+    for &i in indices {
+        let (b, g) = if Some(i) == transparent {
+            ([0; 4], [0; 4])
+        } else {
+            let [r, g, b] = palette.colors[i as usize];
+            if i >= FIRST_FULLBRIGHT_INDEX {
+                any_fullbright = true;
+                (BLACK, [r, g, b, 0xff])
+            } else {
+                ([r, g, b, 0xff], BLACK)
+            }
+        };
+        base.extend(b);
+        glow.extend(g);
+    }
+
+    let image = |data| {
+        Image::new(
+            Extent3d { width, height, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            data,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        )
+    };
+
+    PaletteLayers { base: image(base), glow: any_fullbright.then(|| image(glow)) }
+}
+
+/// Applies an emissive mask to the material.
+pub fn apply_fullbrights(material: &mut StandardMaterial, glow: Handle<Image>) {
+    const FULLBRIGHT_STRENGTH: f32 = 4.;
+    const FULLBRIGHT_COLOR: LinearRgba =
+        LinearRgba::rgb(FULLBRIGHT_STRENGTH, FULLBRIGHT_STRENGTH, FULLBRIGHT_STRENGTH);
+
+    material.emissive = FULLBRIGHT_COLOR;
+    material.emissive_texture = Some(glow);
+}
+
+/// Copies an MDL material, giving the copy its own VAT instance buffers.
+///
+/// `bevy_open_vat` hands out instance slots per material, so a copy that kept the original's
+/// buffers would have its slots collide with those of the original.
+pub fn copy_vat_material(
+    material: &VatStandardMaterial,
+    buffers: &mut Assets<ShaderBuffer>,
+) -> VatStandardMaterial {
+    let mut copy = material.clone();
+    copy.extension.instance = buffers.add(ShaderBuffer::from(vec![VatInstanceData::default()]));
+    copy
 }
 
 #[derive(Reflect, Default)]
@@ -413,47 +484,42 @@ async fn load_mdl(
 
     // Every material gets its own instance buffer, as `bevy_open_vat` hands out instance slots
     // per material.
-    let mut materials = Vec::new();
-    let mut add_material = |load_context: &mut bevy_asset::LoadContext<'_>,
-                            label: String,
-                            indices: &[u8]|
+    let add_material = |load_context: &mut bevy_asset::LoadContext<'_>,
+                        label: String,
+                        indices: &[u8]|
      -> Handle<VatStandardMaterial> {
-        let mut img =
-            palette_image(indices, raw.texture_width(), raw.texture_height(), palette, None);
-        // Skins are lit, so they have to be in the same colour space as the BSP textures
-        // for models to match the world around them.
-        img.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
-        let img = load_context.add_labeled_asset(format!("img{label}"), img);
+        // Skins are lit, so they're sRGB like the BSP textures for models to match the world
+        // around them.
+        let layers =
+            palette_layers(indices, raw.texture_width(), raw.texture_height(), palette, None);
+        let img = load_context.add_labeled_asset(format!("img{label}"), layers.base);
+        let glow =
+            layers.glow.map(|glow| load_context.add_labeled_asset(format!("glow{label}"), glow));
+        let mut base = StandardMaterial {
+            perceptual_roughness: 1.,
+            lightmap_exposure: LIGHTMAP_EXPOSURE,
+            ..StandardMaterial::from(img)
+        };
+        if let Some(glow) = glow {
+            apply_fullbrights(&mut base, glow);
+        }
         let instance = load_context.add_labeled_asset(
             format!("instances{label}"),
             ShaderBuffer::from(vec![VatInstanceData::default()]),
         );
-        let blend = load_context.add_labeled_asset(
-            format!("blend{label}"),
-            ShaderBuffer::from(vec![VatBlendData::default()]),
-        );
-        let material = load_context.add_labeled_asset(
+        load_context.add_labeled_asset(
             format!("stdmat{label}"),
             ExtendedMaterial {
-                base: StandardMaterial {
-                    perceptual_roughness: 1.,
-                    lightmap_exposure: LIGHTMAP_EXPOSURE,
-                    ..StandardMaterial::from(img)
-                },
+                base,
                 extension: OpenVatExtension {
                     vat_texture: vat_texture.clone(),
                     min_pos: Vec3::from(vat::VAT_MIN),
                     max_pos: Vec3::from(vat::VAT_MAX),
                     frame_count: vat_rows,
                     instance,
-                    blend,
-                    // Set by `sync_mdl_blend_shaders` once the model is loaded.
-                    blending: false,
                 },
             },
-        );
-        materials.push(material.clone());
-        material
+        )
     };
 
     let textures = raw
@@ -612,7 +678,6 @@ async fn load_mdl(
         vat_texture,
         remap,
         textures,
-        materials,
         frame_anims,
         flags: raw
             .flags()
@@ -754,11 +819,10 @@ pub(crate) fn propagate_mdl_settings(
 /// These aren't reflected, so they can't be part of the model's [`WorldAsset`].
 fn setup_mdl_vats(
     mut commands: Commands,
-    entities: Query<(Entity, &CalculatedMdlSettings, Has<MdlNoLerp>), Without<VatAnimator>>,
+    entities: Query<(Entity, &CalculatedMdlSettings), Without<VatAnimator>>,
     mdls: Res<Assets<Mdl>>,
-    interp: Res<MdlInterpolation>,
 ) {
-    for (entity, settings, no_lerp) in &entities {
+    for (entity, settings) in &entities {
         let Some(mdl) = mdls.get(&settings.mdl) else {
             continue;
         };
@@ -766,47 +830,10 @@ fn setup_mdl_vats(
             continue;
         };
 
-        let mut animator =
+        let animator =
             VatAnimator::new(mdl.remap.clone(), mdl.vat_texture.clone(), clip.clip.clone());
-        animator.set_blending(interp.enabled && !no_lerp);
 
         commands.entity(entity).insert((animator, VatMaterialReady, MeshTag::new(0)));
-    }
-}
-
-/// Compiles the materials of every MDL with the blend shader while [`MdlInterpolation`] is
-/// enabled, and without it (which is cheaper) otherwise.
-///
-/// The loader builds the materials itself, so `bevy_open_vat`'s per-animator material variants
-/// don't apply to them. Instead, all MDL materials switch at once; a model with [`MdlNoLerp`]
-/// then uses the blend shader with no blend layer.
-fn sync_mdl_blend_shaders(
-    interp: Res<MdlInterpolation>,
-    mut events: MessageReader<AssetEvent<Mdl>>,
-    mdls: Res<Assets<Mdl>>,
-    mut materials: ResMut<Assets<VatStandardMaterial>>,
-) {
-    let mut sync = |mdl: &Mdl| {
-        for handle in &mdl.materials {
-            if materials.get(handle).is_some_and(|mat| mat.extension.blending != interp.enabled)
-                && let Some(mut mat) = materials.get_mut(handle)
-            {
-                mat.extension.blending = interp.enabled;
-            }
-        }
-    };
-
-    if interp.is_changed() {
-        events.clear();
-        mdls.iter().for_each(|(_, mdl)| sync(mdl));
-    } else {
-        for event in events.read() {
-            if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event
-                && let Some(mdl) = mdls.get(*id)
-            {
-                sync(mdl);
-            }
-        }
     }
 }
 
@@ -893,5 +920,55 @@ mod tests {
         assert_eq!(fullbright_fraction(&[0, 100, 223, 223]), 0.);
         assert_eq!(fullbright_fraction(&[0, 224, 255, 100]), 0.5);
         assert_eq!(fullbright_fraction(&[FIRST_FULLBRIGHT_INDEX; 8]), 1.);
+    }
+
+    fn gray_palette() -> Palette {
+        Palette { colors: std::array::from_fn(|i| [i as u8; 3]) }
+    }
+
+    #[test]
+    fn palette_layers_splits_fullbrights() {
+        let layers = palette_layers(&[10, 224, 255, 223], 4, 1, &gray_palette(), None);
+        assert_eq!(
+            layers.base.data.as_deref().unwrap(),
+            &[10, 10, 10, 255, 0, 0, 0, 255, 0, 0, 0, 255, 223, 223, 223, 255]
+        );
+        let glow = layers.glow.expect("has fullbrights");
+        assert_eq!(
+            glow.data.as_deref().unwrap(),
+            &[0, 0, 0, 255, 224, 224, 224, 255, 255, 255, 255, 255, 0, 0, 0, 255]
+        );
+        assert_eq!(glow.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(layers.base.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+    }
+
+    #[test]
+    fn palette_layers_without_fullbrights_has_no_glow() {
+        let layers = palette_layers(&[0, 100, 223], 3, 1, &gray_palette(), None);
+        assert!(layers.glow.is_none());
+        assert_eq!(
+            layers.base.data.as_deref().unwrap(),
+            &[0, 0, 0, 255, 100, 100, 100, 255, 223, 223, 223, 255]
+        );
+    }
+
+    #[test]
+    fn transparent_index_is_not_fullbright() {
+        assert!(palette_layers(&[10, 255], 2, 1, &gray_palette(), Some(255)).glow.is_none());
+        let layers = palette_layers(&[230, 255], 2, 1, &gray_palette(), Some(255));
+        assert_eq!(layers.base.data.as_deref().unwrap(), &[0, 0, 0, 255, 0, 0, 0, 0]);
+        assert_eq!(
+            layers.glow.unwrap().data.as_deref().unwrap(),
+            &[230, 230, 230, 255, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn fullbrights_glow_at_lightmap_exposure() {
+        let mut material = StandardMaterial { lightmap_exposure: 1234., ..Default::default() };
+        let glow = Handle::<Image>::default();
+        apply_fullbrights(&mut material, glow.clone());
+        assert_eq!(material.emissive_texture, Some(glow));
+        assert_eq!(material.emissive, LinearRgba::rgb(1234., 1234., 1234.));
     }
 }

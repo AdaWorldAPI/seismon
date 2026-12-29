@@ -20,26 +20,22 @@
 //!
 //! `cargo run --example api -- /path/to/id1`
 
-#[path = "../tests/common/mod.rs"]
-#[allow(dead_code)]
-mod common;
-
 use std::io::{BufRead, Write};
 
 use bevy::{ecs::message::MessageCursor, prelude::*};
-use common::{MAX_LOAD_FRAMES, MessageDecoder, TICK, TestApp, build_app};
 use seismon::{
-    common::{
-        net::{
-            ButtonFlags, ClientCmd, ClientMessage, ClientPayload, MessageKind, ServerCmd,
-            ServerMessage,
-        },
-        world::phys::CollideKind,
+    common::net::{
+        ButtonFlags, ClientCmd, ClientMessage, ClientPayload, MessageKind, NETQUAKE, QAngles,
+        ServerCmd, ServerCmdDecoder, ServerMessage, SignOnStage,
     },
+    headless::{DEFAULT_TICK, HeadlessConfig, HeadlessServer},
+    physics::phys::CollideKind,
     server::{ServerCtx, parity, world::ServerEnts},
 };
-use seismon_utils::QAngles;
 use serde_json::{Map, Value, json};
+
+/// Give up if a level hasn't loaded after this many updates.
+const MAX_LOAD_FRAMES: usize = 10_000;
 
 /// The box around a player.
 const HULL: (Vec3, Vec3) = (Vec3::new(-16., -16., -24.), Vec3::new(16., 16., 32.));
@@ -101,7 +97,7 @@ fn num(v: &Value) -> f32 {
 
 /// These fields of everything in the level, or of the player alone.
 fn edicts(
-    app: &TestApp,
+    app: &HeadlessServer,
     names: &[&str],
     only: Option<std::ops::RangeInclusive<u16>>,
 ) -> Vec<Value> {
@@ -119,7 +115,7 @@ fn edicts(
         .collect()
 }
 
-fn send(app: &mut TestApp, client_id: usize, cmd: ClientCmd) {
+fn send(app: &mut HeadlessServer, client_id: usize, cmd: ClientCmd) {
     app.server_world_mut().write_message(ClientMessage {
         client_id,
         kind: MessageKind::Reliable,
@@ -129,16 +125,18 @@ fn send(app: &mut TestApp, client_id: usize, cmd: ClientCmd) {
 
 /// What the server says to one player, and what of it was not told yet.
 struct Ear {
-    decoder: MessageDecoder,
+    decoder: ServerCmdDecoder,
     events: Vec<Value>,
 }
 
 struct Game {
-    app: TestApp,
+    app: HeadlessServer,
     /// How far the server's messages were read.
     cursor: Option<MessageCursor<ServerMessage>>,
     ears: Vec<Ear>,
     players: usize,
+    /// Whether a level has started that nobody has entered yet.
+    started: bool,
 }
 
 impl Game {
@@ -150,7 +148,7 @@ impl Game {
     /// Waits for a level and enters it.
     fn sign_on(&mut self, map: &str) -> Result<(), String> {
         let path = format!("maps/{map}.bsp");
-        let messages = |app: &TestApp, cursor: &mut MessageCursor<ServerMessage>| {
+        let messages = |app: &HeadlessServer, cursor: &mut MessageCursor<ServerMessage>| {
             cursor.read(app.server_world().resource::<Messages<ServerMessage>>()).count()
         };
         let mut cursor = self.app.server_world().resource::<Messages<ServerMessage>>().get_cursor();
@@ -166,16 +164,23 @@ impl Game {
             }
         }
         self.cursor = Some(cursor);
+        let protocol = parity::protocol(self.app.server_world()).unwrap_or(&NETQUAKE);
         self.ears = (0..self.players)
-            .map(|_| Ear { decoder: MessageDecoder::new(&self.app), events: Vec::new() })
+            .map(|_| Ear { decoder: ServerCmdDecoder::new(protocol), events: Vec::new() })
             .collect();
+        self.enter();
+        Ok(())
+    }
+
+    /// Every player enters the level that has started.
+    fn enter(&mut self) {
+        self.started = false;
         for player in 0..self.players {
             for cmd in ["prespawn", "spawn", "begin"] {
                 send(&mut self.app, player, ClientCmd::StringCmd { cmd: cmd.to_owned().into() });
                 self.update();
             }
         }
-        Ok(())
     }
 
     /// One tick, and what the server said in it.
@@ -185,12 +190,18 @@ impl Game {
         let messages = self.app.server_world().resource::<Messages<ServerMessage>>();
         for message in cursor.read(messages) {
             let Some(ear) = self.ears.get_mut(message.client_id) else { continue };
-            for cmd in ear.decoder.decode([message]) {
-                let text =
-                    |t: &seismon_utils::QString| String::from_utf8_lossy(&t.raw).trim().to_owned();
+            let mut cmds = Vec::new();
+            message.payload.decode_into(&mut ear.decoder, &mut cmds);
+            for cmd in cmds {
+                let text = |raw: &[u8]| String::from_utf8_lossy(raw).trim().to_owned();
                 ear.events.extend(match &cmd {
-                    ServerCmd::Print { text: t } => Some(json!({"print": text(t)})),
-                    ServerCmd::CenterPrint { text: t } => Some(json!({"message": text(t)})),
+                    // Only sent when a level starts, e.g. because somebody has left the last one.
+                    ServerCmd::SignOnStage { stage: SignOnStage::Prespawn } => {
+                        self.started = true;
+                        None
+                    }
+                    ServerCmd::Print { text: t } => Some(json!({"print": text(&t.raw)})),
+                    ServerCmd::CenterPrint { text: t } => Some(json!({"message": text(&t.raw)})),
                     ServerCmd::KilledMonster => Some(json!("killed a monster")),
                     ServerCmd::FoundSecret => Some(json!("found a secret")),
                     ServerCmd::Intermission => Some(json!("level finished")),
@@ -206,6 +217,9 @@ impl Game {
                 self.act_one(player, act, tick);
             }
             self.update();
+            if self.started {
+                self.enter();
+            }
         }
     }
 
@@ -215,7 +229,7 @@ impl Game {
             if act[name].as_bool() == Some(true) { flag } else { ButtonFlags::empty() }
         };
         let cmd = ClientCmd::Move {
-            delta_time: TICK,
+            delta_time: DEFAULT_TICK,
             angles: QAngles {
                 pitch_deg: number("pitch") as f32,
                 yaw_deg: number("yaw") as f32,
@@ -312,7 +326,8 @@ impl Game {
 
 fn main() {
     let dir = std::env::args().nth(1).expect("the path of the id1 directory");
-    let mut game = Game { app: build_app(dir.into()), cursor: None, ears: Vec::new(), players: 1 };
+    let app = HeadlessServer::new(HeadlessConfig::new([dir.into()]));
+    let mut game = Game { app, cursor: None, ears: Vec::new(), players: 1, started: false };
     let mut out = std::io::stdout().lock();
     for line in
         std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty())
