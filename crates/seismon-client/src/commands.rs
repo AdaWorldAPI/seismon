@@ -7,6 +7,7 @@ use bevy_mod_commands::{
 };
 use bevy_seedling::prelude::AudioSample;
 use clap::Parser;
+use seismon_core::net::line::Line;
 
 use crate::NewConnection;
 use seismon_core::{console::TextAsset, net::SignOnStage};
@@ -150,11 +151,24 @@ pub fn register_commands(client: &mut EntityWorldMut) {
     #[derive(Parser)]
     #[command(name = "connect", about = "Connect to a remote server")]
     struct Connect {
+        /// The server's address, e.g. `wss://game.example.org`.
         remote: String,
     }
 
     // set up connection console commands
     client.command(|In((_, Connect { remote })): In<(Entity, Connect)>, mut commands: Commands| {
+        if remote.starts_with("ws://") || remote.starts_with("wss://") {
+            return match Line::call(&remote) {
+                Ok(line) => {
+                    // From now on, so that the demos that `quake.rc` starts next don't replace it.
+                    commands.insert_resource(line.clone());
+                    commands.write_message(NewConnection::Line(line));
+                    ExecResult::default()
+                }
+                Err(e) => format!("Couldn't connect: {e}").into(),
+            };
+        }
+
         match connect(&remote) {
             Ok((new_conn, new_state)) => {
                 commands.write_message(NewConnection::Server(Some(Box::new(new_conn)), new_state));
@@ -241,6 +255,7 @@ pub fn register_commands(client: &mut EntityWorldMut) {
         assets: Res<AssetServer>,
         mut time: ResMut<Time<Virtual>>,
         mut demo_queue: ResMut<DemoQueue>,
+        line: Option<Res<Line>>,
     ) -> ControlFlow<ExecResult, Box<Vec<String>>> {
         let local_server = local_servers.get(caller).ok();
 
@@ -263,7 +278,10 @@ pub fn register_commands(client: &mut EntityWorldMut) {
 
         // Only actually start playing the demos if we aren't already running a server
         // (this appears to be Quake's expected behaviour?)
-        if !local_server_active && let Some(demo) = demo_queue.next_demo() {
+        if !local_server_active
+            && line.is_none()
+            && let Some(demo) = demo_queue.next_demo()
+        {
             // TODO: This should look for demos in root or `/demos`
             commands.write_message(NewConnection::Demo(assets.load(format!("{demo}.dem"))));
         }

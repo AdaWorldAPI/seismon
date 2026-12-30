@@ -23,7 +23,6 @@ use std::{
 
 use bevy::{
     asset::embedded_asset,
-    audio::AudioPlugin,
     image::TextureAtlasLayout,
     picking::{
         events::{PointerClick, PointerOver},
@@ -85,8 +84,7 @@ pub fn run(target_dir: PathBuf) -> DownloadOutcome {
                     }),
                     ..default()
                 })
-                .set(ImagePlugin::default_nearest())
-                .disable::<AudioPlugin>(),
+                .set(ImagePlugin::default_nearest()),
         )
         .add_plugins(LibreQuakeDownloaderPlugin { target_dir, outcome: outcome.clone() })
         .run();

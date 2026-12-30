@@ -1,0 +1,549 @@
+//! A computer player for levels made for several players. It knows only what a person would: what
+//! is before its eyes, a moment later, and it aims with an error.
+//!
+//! While nobody is in sight it fetches whatever helps most for the time it takes to walk there.
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
+
+use bevy::prelude::*;
+use seismon::{
+    common::net::{ButtonFlags, ClientCmd, QAngles},
+    physics::phys::CollideKind,
+    qc::QcValue,
+    server::{ServerCtx, parity, world::ServerEnts},
+};
+
+/// How fast a player runs, and the highest step it walks up without a jump.
+const RUN: f32 = 320.;
+const STEP: f32 = 18.;
+/// How high it gets with a jump.
+const JUMP: f32 = 42.;
+
+/// How far apart the spots are that it knows.
+const CELL: f32 = 24.;
+const MOST_SPOTS: usize = 60_000;
+
+/// The box around a player.
+const HULL: (Vec3, Vec3) = (Vec3::new(-16., -16., -24.), Vec3::new(16., 16., 32.));
+
+/// How long it takes to notice somebody, in seconds, and to turn, in degrees a second.
+const NOTICE: f32 = 0.3;
+const TURN: f32 = 360.;
+/// How far it aims off, in degrees.
+const MISS: f32 = 6.;
+/// How far to either side it sees, in degrees.
+const SIGHT: f32 = 55.;
+
+/// How much a point of health, a better weapon and a shell raise the chance to win a fight, from
+/// 275 fights between two of these.
+const PER_HEALTH: f32 = 1.08 / 52.;
+const PER_RANK: f32 = 0.64 / 2.5;
+const PER_AMMO: f32 = 0.65 / 188.;
+
+/// Class, item bit, and how good it is. The shotgun, which everybody has, is 1.
+const WEAPONS: [(&str, u32, f32); 6] = [
+    ("weapon_supershotgun", 2, 3.),
+    ("weapon_nailgun", 4, 2.),
+    ("weapon_supernailgun", 8, 4.),
+    ("weapon_grenadelauncher", 16, 4.),
+    ("weapon_rocketlauncher", 32, 5.),
+    ("weapon_lightning", 64, 5.),
+];
+
+type Key = (i32, i32, i32);
+
+fn key(p: Vec3) -> Key {
+    ((p.x / CELL).round() as i32, (p.y / CELL).round() as i32, (p.z / 20.).round() as i32)
+}
+
+struct Trace {
+    ratio: f32,
+    end: Vec3,
+    start_solid: bool,
+}
+
+/// How far a player, or a point, gets if only the level itself is in the way.
+fn trace(ctx: &ServerCtx, from: Vec3, to: Vec3, point: bool) -> Trace {
+    let (min, max) = if point { (Vec3::ZERO, Vec3::ZERO) } else { HULL };
+    match ctx.collision().trace(&ServerEnts, ctx.world, from, min, max, to) {
+        Ok(t) => Trace { ratio: t.ratio(), end: t.end_point(), start_solid: t.start_solid() },
+        Err(_) => Trace { ratio: 0., end: from, start_solid: true },
+    }
+}
+
+/// How far `player` gets with everything in the way.
+fn trace_all(ctx: &ServerCtx, player: Entity, from: Vec3, to: Vec3) -> Option<Trace> {
+    let (t, _) =
+        ctx.trace_entity_move(player, from, HULL.0, HULL.1, to, CollideKind::Normal).ok()?;
+    Some(Trace { ratio: t.ratio(), end: t.end_point(), start_solid: t.start_solid() })
+}
+
+/// Slime and lava.
+fn burns(ctx: &ServerCtx, p: Vec3) -> bool {
+    matches!(ctx.point_contents_raw(p) as i32, -4 | -5)
+}
+
+/// Where one can walk: spots a cell apart, found from where players start.
+#[derive(Default)]
+struct Way {
+    at: BTreeMap<Key, Vec3>,
+    next: BTreeMap<Key, Vec<(Key, f32)>>,
+}
+
+impl Way {
+    fn grow(&mut self, ctx: &ServerCtx, player: Entity, start: Vec3) {
+        let floor = trace(ctx, start, start - Vec3::Z * 300., false);
+        if floor.start_solid || floor.ratio >= 1. || self.at.contains_key(&key(floor.end)) {
+            return;
+        }
+        self.at.insert(key(floor.end), floor.end);
+        let mut edge = vec![key(floor.end)];
+        while let Some(from) = edge.pop() {
+            if self.at.len() >= MOST_SPOTS {
+                return;
+            }
+            let here = self.at[&from];
+            for side in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y] {
+                let found = [STEP, JUMP].into_iter().find_map(|rise| {
+                    let up = trace(ctx, here, here + Vec3::Z * rise, false).end;
+                    let over = trace(ctx, up, up + side * CELL, false);
+                    if over.ratio < 1. {
+                        return None;
+                    }
+                    let below = over.end - Vec3::Z * (rise + 1400.);
+                    let level = trace(ctx, over.end, below, false);
+                    // A bridge is no part of the level, but one can stand on it. Inside of a
+                    // shut door only the level counts.
+                    let down = trace_all(ctx, player, over.end, below)
+                        .filter(|t| !t.start_solid && t.ratio < 1. && t.end.z > level.end.z + 1.)
+                        .unwrap_or(level);
+                    Some((rise, down))
+                });
+                let Some((rise, down)) = found else { continue };
+                let bad = burns(ctx, down.end) || burns(ctx, down.end - Vec3::Z * 18.);
+                if down.start_solid || down.ratio >= 1. || bad {
+                    continue;
+                }
+                let to = key(down.end);
+                self.at.entry(to).or_insert_with(|| {
+                    edge.push(to);
+                    down.end
+                });
+                let fall = here.z - down.end.z;
+                let hurts = (fall - 40.).max(0.) * if fall < 260. { 0.5 } else { 3. };
+                let jump = if rise > STEP { 60. } else { 0. };
+                self.next.entry(from).or_default().push((to, CELL + hurts + jump));
+            }
+        }
+    }
+
+    /// The spot nearest to `p` if it is within `most`.
+    fn near(&self, p: Vec3, most: f32) -> Option<Key> {
+        let (far, spot) = self
+            .at
+            .iter()
+            .map(|(k, at)| (at.distance_squared(p), *k))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (far <= most * most).then_some(spot)
+    }
+
+    /// The shortest ways from `start`: how far each spot is, and the one before it.
+    fn all(&self, start: Key, most: f32) -> (BTreeMap<Key, f32>, BTreeMap<Key, Key>) {
+        let (mut cost, mut from) = (BTreeMap::from([(start, 0.)]), BTreeMap::new());
+        let mut edge = BinaryHeap::from([(Reverse(0u32), start)]);
+        while let Some((Reverse(far), spot)) = edge.pop() {
+            let so_far = cost[&spot];
+            if (so_far * 16.) as u32 != far || so_far > most {
+                continue;
+            }
+            for &(to, more) in self.next.get(&spot).into_iter().flatten() {
+                let total = so_far + more;
+                if cost.get(&to).is_none_or(|known| total < *known) {
+                    cost.insert(to, total);
+                    from.insert(to, spot);
+                    edge.push((Reverse((total * 16.) as u32), to));
+                }
+            }
+        }
+        (cost, from)
+    }
+
+    fn back(&self, from: &BTreeMap<Key, Key>, goal: Key) -> Vec<Vec3> {
+        let mut spots = vec![goal];
+        while let Some(before) = from.get(&spots[spots.len() - 1]) {
+            spots.push(*before);
+        }
+        spots.iter().rev().map(|k| self.at[k]).collect()
+    }
+}
+
+/// What can be known of a player.
+#[derive(Debug, Clone, Copy)]
+pub struct Player {
+    pub origin: Vec3,
+    pub health: f32,
+    pub armor: f32,
+    pub items: u32,
+    pub frags: f32,
+    eyes: Vec3,
+    weapon: u32,
+    ammo: [f32; 4],
+}
+
+fn number(world: &World, edict: u16, field: &str) -> f32 {
+    match parity::edict_field(world, edict, field) {
+        Ok(QcValue::Float(v)) => v,
+        _ => 0.,
+    }
+}
+
+fn vector(world: &World, edict: u16, field: &str) -> Vec3 {
+    match parity::edict_field(world, edict, field) {
+        Ok(QcValue::Vector(v)) => v,
+        _ => Vec3::ZERO,
+    }
+}
+
+impl Player {
+    /// The player in client slot `slot`, if somebody is in it.
+    pub fn in_slot(world: &World, slot: u16) -> Option<Player> {
+        let edict = slot + 1;
+        // The places of those who aren't there are kept free, as entities without a class.
+        match parity::edict_field(world, edict, "classname") {
+            Ok(QcValue::String(class)) if class.as_bytes() == Some(b"player".as_slice()) => {}
+            _ => return None,
+        }
+        let origin = vector(world, edict, "origin");
+        Some(Player {
+            origin,
+            health: number(world, edict, "health"),
+            armor: number(world, edict, "armorvalue"),
+            items: number(world, edict, "items") as u32,
+            frags: number(world, edict, "frags"),
+            eyes: origin + vector(world, edict, "view_ofs"),
+            weapon: number(world, edict, "weapon") as u32,
+            ammo: ["ammo_shells", "ammo_nails", "ammo_rockets", "ammo_cells"]
+                .map(|field| number(world, edict, field)),
+        })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.health > 0.
+    }
+}
+
+/// Something that can be picked up.
+struct Thing {
+    edict: u16,
+    class: String,
+    middle: Vec3,
+    there: bool,
+}
+
+fn things(world: &mut World) -> Vec<Thing> {
+    let edicts = ServerCtx::new(world).edicts().iter().map(|(edict, _)| edict).collect::<Vec<_>>();
+    let of = |edict| {
+        let Ok(QcValue::String(class)) = parity::edict_field(world, edict, "classname") else {
+            return None;
+        };
+        let class = class.to_string_lossy()?.into_owned();
+        let kind = ["item_", "weapon_", "info_player_deathmatch"];
+        kind.iter().any(|k| class.starts_with(k)).then(|| {
+            let (min, max) = (vector(world, edict, "absmin"), vector(world, edict, "absmax"));
+            let middle = if class.starts_with("info") {
+                vector(world, edict, "origin")
+            } else {
+                (min + max) / 2.
+            };
+            // What was taken is there again later, and not solid (`SOLID_TRIGGER`) until then.
+            Thing { edict, class, middle, there: number(world, edict, "solid") == 1. }
+        })
+    };
+    edicts.into_iter().filter_map(of).collect()
+}
+
+fn yaw(from: Vec3, to: Vec3) -> f32 {
+    (to.y - from.y).atan2(to.x - from.x).to_degrees()
+}
+
+fn pitch(from: Vec3, to: Vec3) -> f32 {
+    -(to.z - from.z).atan2((to - from).truncate().length()).to_degrees()
+}
+
+/// The smallest turn from one direction to another.
+fn turn(from: f32, to: f32) -> f32 {
+    (to - from + 180.).rem_euclid(360.) - 180.
+}
+
+/// Small and always the same for the same seed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn bell(&mut self, width: f32) -> f32 {
+        let (r, a) = (self.roll().max(1e-6), self.roll());
+        width * (-2. * r.ln()).sqrt() * (a * std::f32::consts::TAU).cos()
+    }
+
+    /// Whether something happens now that happens `often` times a second.
+    fn now(&mut self, often: f32, dt: f32) -> bool {
+        self.roll() < often * dt
+    }
+}
+
+pub struct Bot {
+    slot: u16,
+    way: Way,
+    things: Vec<Thing>,
+    looked: f32,
+    yaw: f32,
+    pitch: f32,
+    /// How long somebody has been in sight, in seconds.
+    seen: f32,
+    /// Where somebody was seen last, and when.
+    last: Option<(Vec3, f32)>,
+    path: Vec<Vec3>,
+    stuck: f32,
+    /// Things it could not get to, and until when it leaves them.
+    avoid: BTreeMap<u16, f32>,
+    heading_for: Option<u16>,
+    off: (f32, f32),
+    side: f32,
+    dice: Dice,
+}
+
+impl Bot {
+    /// Looks around in the level that is running.
+    pub fn new(world: &mut World, slot: u16, seed: u64) -> Option<Bot> {
+        let things = things(world);
+        let ctx = ServerCtx::new(world);
+        let player = ctx.edicts().get(slot + 1)?;
+        let mut way = Way::default();
+        for thing in &things {
+            let lift = if thing.class.starts_with("info") { 1. } else { 8. };
+            if thing.class.starts_with("info") || thing.class.starts_with("weapon_") {
+                way.grow(&ctx, player, thing.middle + Vec3::Z * lift);
+            }
+        }
+        Some(Bot {
+            slot,
+            way,
+            things,
+            looked: 0.,
+            yaw: 0.,
+            pitch: 0.,
+            seen: 0.,
+            last: None,
+            path: Vec::new(),
+            stuck: 0.,
+            avoid: BTreeMap::new(),
+            heading_for: None,
+            off: (0., 0.),
+            side: 1.,
+            dice: Dice(seed | 1),
+        })
+    }
+
+    /// How many spots of the level it knows.
+    pub fn knows(&self) -> usize {
+        self.way.at.len()
+    }
+
+    /// Turns as fast as it can, and returns whether it looks there.
+    fn turn_to(&mut self, yaw: f32, pitch: f32, dt: f32) -> bool {
+        let off = turn(self.yaw, yaw);
+        self.yaw += off.clamp(-TURN * dt, TURN * dt);
+        self.pitch += (pitch - self.pitch).clamp(-TURN * dt, TURN * dt);
+        off.abs() < 8.
+    }
+
+    fn cmd(
+        &self,
+        dt: f32,
+        fwd: f32,
+        side: f32,
+        attack: bool,
+        jump: bool,
+        impulse: u32,
+    ) -> ClientCmd {
+        let mut button_flags = ButtonFlags::empty();
+        button_flags.set(ButtonFlags::ATTACK, attack);
+        button_flags.set(ButtonFlags::JUMP, jump);
+        ClientCmd::Move {
+            delta_time: std::time::Duration::from_secs_f32(dt),
+            angles: QAngles { pitch_deg: self.pitch, yaw_deg: self.yaw, roll_deg: 0. },
+            fwd_move: fwd as i32,
+            side_move: side as i32,
+            up_move: 0,
+            button_flags,
+            impulse,
+        }
+    }
+
+    /// How much this helps it now.
+    fn gain(&self, me: &Player, class: &str) -> f32 {
+        let best = WEAPONS.iter().filter(|w| me.items & w.1 != 0).map(|w| w.2).fold(1., f32::max);
+        let armor = |points: f32| PER_HEALTH * (points - me.armor * 0.5).max(0.);
+        match class {
+            "item_health" => PER_HEALTH * (100. - me.health).clamp(0., 25.),
+            // Their points times the share of the damage that they take.
+            "item_armor1" => armor(30.),
+            "item_armor2" => armor(90.),
+            "item_armorInv" => armor(160.),
+            "item_shells" => PER_AMMO * 20.,
+            "item_spikes" => PER_AMMO * 25.,
+            "item_rockets" => PER_AMMO * 5.,
+            "item_cells" => PER_AMMO * 6.,
+            _ => WEAPONS.iter().find(|w| w.0 == class).map_or(0., |(_, bit, rank)| {
+                let new = if me.items & bit == 0 { PER_AMMO * 25. } else { 0. };
+                PER_RANK * (rank - best).max(0.) + new
+            }),
+        }
+    }
+
+    /// The weapon to use at this distance, as its impulse and item bit.
+    fn choose(me: &Player, far: f32) -> (u32, u32) {
+        let [shells, nails, rockets, cells] = me.ammo;
+        [
+            (32, 7, rockets >= 1. && far > 160.),
+            (64, 8, cells >= 1. && far < 600.),
+            (8, 5, nails >= 4.),
+            (2, 3, shells >= 2.),
+            (16, 6, rockets >= 1. && far > 160.),
+            (4, 4, nails >= 2.),
+            (1, 2, shells >= 1.),
+        ]
+        .into_iter()
+        .find(|&(bit, _, ok)| me.items & bit != 0 && ok)
+        .map_or((1, 4096), |(bit, impulse, _)| (impulse, bit))
+    }
+
+    /// What it does for the next `dt` seconds.
+    pub fn think(&mut self, world: &mut World, slots: u16, now: f32, dt: f32) -> Option<ClientCmd> {
+        let me = Player::in_slot(world, self.slot)?;
+        if !me.alive() {
+            self.path.clear();
+            self.seen = 0.;
+            return Some(self.cmd(dt, 0., 0., false, (now * 4.) as i32 % 2 == 0, 0));
+        }
+        if now - self.looked > 0.25 || now < self.looked {
+            (self.things, self.looked) = (things(world), now);
+        }
+
+        // Whoever is nearest of those in the open, and before its eyes unless it is fighting.
+        let others = (0..slots).filter(|slot| *slot != self.slot);
+        let others = others.filter_map(|slot| Player::in_slot(world, slot)).collect::<Vec<_>>();
+        let ctx = ServerCtx::new(world);
+        let foe = others
+            .iter()
+            .filter(|foe| foe.alive())
+            .filter(|foe| {
+                let ahead = turn(self.yaw, yaw(me.eyes, foe.origin)).abs() < SIGHT;
+                (ahead || self.seen > NOTICE) && trace(&ctx, me.eyes, foe.eyes, true).ratio >= 1.
+            })
+            .min_by(|a, b| a.origin.distance(me.origin).total_cmp(&b.origin.distance(me.origin)));
+        match foe {
+            Some(foe) => {
+                self.seen += dt;
+                self.last = Some((foe.origin, now));
+            }
+            None => self.seen = 0.,
+        }
+        if let Some(foe) = foe
+            && self.seen > NOTICE
+        {
+            return Some(self.fight(&me, foe, dt));
+        }
+        if self.path.is_empty() && self.seen == 0. {
+            self.plan(&me, now);
+        }
+        Some(self.walk(&me, now, dt))
+    }
+
+    fn fight(&mut self, me: &Player, foe: &Player, dt: f32) -> ClientCmd {
+        if self.dice.now(3., dt) {
+            self.off = (self.dice.bell(MISS), self.dice.bell(MISS / 2.));
+        }
+        if self.dice.now(0.8, dt) {
+            self.side = -self.side;
+        }
+        let aim = foe.origin + Vec3::Z * 6.;
+        let far = me.eyes.distance(aim);
+        let on = self.turn_to(yaw(me.eyes, aim) + self.off.0, pitch(me.eyes, aim) + self.off.1, dt);
+        let (impulse, bit) = Self::choose(me, far);
+        let ready = me.weapon == bit;
+        let fwd = if far > 400. || bit == 4096 { RUN } else { 0. };
+        self.path.clear();
+        self.cmd(dt, fwd, RUN * self.side, on && ready, false, if ready { 0 } else { impulse })
+    }
+
+    /// Decides where to go: to what helps most for the time it takes, else to where somebody was
+    /// seen last, else anywhere.
+    fn plan(&mut self, me: &Player, now: f32) {
+        self.stuck = 0.;
+        self.heading_for = None;
+        let Some(at) = self.way.near(me.origin, 900.) else { return };
+        let (cost, from) = self.way.all(at, 3000.);
+        let best = self
+            .things
+            .iter()
+            .filter(|t| t.there && self.avoid.get(&t.edict).is_none_or(|until| *until < now))
+            .filter_map(|t| {
+                let spot = self.way.near(t.middle, 60.).filter(|spot| *spot != at)?;
+                Some((self.gain(me, &t.class) / (cost.get(&spot)? / RUN + 1.), spot, t.edict))
+            })
+            .filter(|(worth, ..)| *worth > 0.)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let seen = self.last.take().filter(|(_, when)| now - when < 6.);
+        let seen = seen.and_then(|(p, _)| self.way.near(p, 90.)).filter(|k| cost.contains_key(k));
+        let goal = match (best, seen) {
+            // Unhurt it goes after somebody it has just seen.
+            (_, Some(spot)) if me.health >= 60. && spot != at => spot,
+            (Some((_, spot, edict)), _) => {
+                self.heading_for = Some(edict);
+                spot
+            }
+            _ => {
+                let any = cost.keys().copied().collect::<BTreeSet<_>>();
+                let pick = (self.dice.roll() * any.len() as f32) as usize;
+                any.into_iter().nth(pick).unwrap_or(at)
+            }
+        };
+        self.path = self.way.back(&from, goal);
+    }
+
+    fn walk(&mut self, me: &Player, now: f32, dt: f32) -> ClientCmd {
+        while let Some(to) = self.path.first()
+            && (to.truncate().distance(me.origin.truncate()) < CELL)
+            && (to.z - me.origin.z).abs() < 60.
+        {
+            self.path.remove(0);
+            self.stuck = 0.;
+        }
+        self.stuck += dt;
+        if self.stuck > 2.5 {
+            if let Some(edict) = self.heading_for.take() {
+                self.avoid.insert(edict, now + 15.);
+            }
+            self.path.clear();
+            self.stuck = 0.;
+        }
+        let Some(&to) = self.path.first() else { return self.cmd(dt, 0., 0., false, false, 0) };
+        let ahead = self.path[self.path.len().min(4) - 1];
+        self.turn_to(yaw(me.origin, ahead), 0., dt);
+        let off = (yaw(me.origin, to) - self.yaw).to_radians();
+        let up = to.z - me.origin.z > STEP && to.truncate().distance(me.origin.truncate()) < 70.;
+        // Once a second, if it doesn't get on.
+        let jump = up || self.stuck > 1. && self.stuck % 1. < dt;
+        self.cmd(dt, RUN * off.cos(), -RUN * off.sin(), false, jump, 0)
+    }
+}

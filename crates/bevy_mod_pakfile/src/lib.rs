@@ -27,12 +27,16 @@ use std::{
 };
 
 use bevy_app::Plugin;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy_asset::io::{
+    ErasedAssetWriter,
+    file::{FileAssetReader, FileAssetWriter},
+};
 use bevy_asset::{
     AssetApp,
     io::{
         AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, ErasedAssetReader,
-        ErasedAssetWriter, PathStream, Reader, VecReader,
-        file::{FileAssetReader, FileAssetWriter},
+        PathStream, Reader, VecReader,
     },
 };
 use bevy_log as log;
@@ -43,6 +47,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::SetOnce;
 
 mod pak;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 /// The file name which, read from any directory, gives a [`DirectoryListing`] of that directory as
 /// JSON. See the [crate documentation](crate#directory-listings).
@@ -115,6 +121,7 @@ fn listing_json(dir: &Path) -> Result<Vec<u8>, AssetReaderError> {
 /// The JSON listing of the directory that `path` (relative to `root`) is a [`DIRECTORY_LISTING`]
 /// in, or `None` if `path` isn't a listing (because it has another name, a real file is there, or
 /// its directory doesn't exist).
+#[cfg(not(target_arch = "wasm32"))]
 fn read_listing(root: &Path, path: &Path) -> Option<Result<Vec<u8>, AssetReaderError>> {
     let dir = listed_directory(root, path)?;
     dir.is_dir().then(|| listing_json(&dir))
@@ -136,6 +143,7 @@ impl Clone for PakSource {
     fn clone(&self) -> Self {
         match self {
             Self::Any(erased) => Self::Any(erased.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(file) => Self::File(FileAssetReader::new(file.root_path())),
         }
     }
@@ -156,6 +164,7 @@ impl PakSource {
                 Ok(Pak::from_backing(file.display(), bytes)?)
             }
 
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(reader) => {
                 let full_path = reader.root_path().join(file);
 
@@ -181,6 +190,7 @@ impl AssetReader for PakSource {
     ) -> impl bevy_asset::io::AssetReaderFuture<Value: Reader + 'a> {
         match self {
             Self::Any(reader) => reader.read(path),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(reader) => match read_listing(reader.root_path(), path) {
                 Some(listing) => Box::pin(async move {
                     Ok(Box::new(VecReader::new(listing?)) as Box<dyn Reader + 'a>)
@@ -196,6 +206,7 @@ impl AssetReader for PakSource {
     ) -> impl bevy_asset::io::AssetReaderFuture<Value: Reader + 'a> {
         match self {
             Self::Any(reader) => reader.read_meta(path),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(reader) => ErasedAssetReader::read_meta(reader, path),
         }
     }
@@ -207,6 +218,7 @@ impl AssetReader for PakSource {
     {
         match self {
             Self::Any(reader) => reader.read_directory(path),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(reader) => ErasedAssetReader::read_directory(reader, path),
         }
     }
@@ -217,6 +229,7 @@ impl AssetReader for PakSource {
     ) -> impl bevy_tasks::ConditionalSendFuture<Output = Result<bool, AssetReaderError>> {
         match self {
             Self::Any(reader) => reader.is_directory(path),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::File(reader) => ErasedAssetReader::is_directory(reader, path),
         }
     }
@@ -230,7 +243,7 @@ impl From<PathBuf> for PakSource {
 
     #[cfg(target_arch = "wasm32")]
     fn from(value: PathBuf) -> Self {
-        Self::Any(AssetSource::get_default_reader(value.to_string())())
+        Self::Any(Arc::new(web::WebReader::new(value)))
     }
 }
 
@@ -538,7 +551,7 @@ impl Plugin for PakfilePlugin {
     fn build(&self, app: &mut bevy_app::App) {
         let sources = self.sources.clone();
         let listing_root = self.writer_root.clone();
-        let mut builder = AssetSourceBuilder::new(move || {
+        let builder = AssetSourceBuilder::new(move || {
             let asset_readers = sources
                 .iter()
                 .map(|reader| {
@@ -551,12 +564,15 @@ impl Plugin for PakfilePlugin {
             Box::new(VfsCollection { inner: asset_readers, writer_root: listing_root.clone() })
         });
 
-        if let Some(root) = self.writer_root.clone() {
-            builder = builder.with_writer(move |create_root| {
+        // A web page can't write files.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = match self.writer_root.clone() {
+            Some(root) => builder.with_writer(move |create_root| {
                 Some(Box::new(FileAssetWriter::new(&root, create_root))
                     as Box<dyn ErasedAssetWriter>)
-            });
-        }
+            }),
+            None => builder,
+        };
 
         app.register_asset_source(self.source_id.clone(), builder);
     }

@@ -13,6 +13,8 @@ pub mod parity;
 mod physics;
 pub mod precache;
 pub mod qc;
+#[cfg(not(target_family = "wasm"))]
+pub mod remote;
 mod rng;
 pub mod save;
 mod spawn;
@@ -363,6 +365,12 @@ impl ClientSlots {
         Some(client)
     }
 
+    /// Empties `slot`, returning the client that was in it, which is for the caller to despawn.
+    #[cfg(not(target_family = "wasm"))]
+    fn vacate(&mut self, slot: usize) -> Option<Entity> {
+        self.slots.get_mut(slot)?.take()
+    }
+
     /// Despawns every client.
     pub fn despawn_all(&mut self, world: &mut World) {
         for client in self.slots.iter_mut().filter_map(Option::take) {
@@ -602,7 +610,7 @@ fn current_protocol(world: &World) -> &'static dyn NetProtocol {
 
 /// Whether `server` skips encoding messages for clients in the same process (`sv_skipprotocol`).
 ///
-/// Every client is in the same process for now, as there's no way for remote clients to connect.
+/// Messages for clients on other machines are encoded either way, see `remote`.
 fn skip_protocol(world: &World, server: Entity) -> bool {
     cached_cvars::<NetVars>(world, server).is_ok_and(|vars| vars.skip_protocol != 0)
 }
@@ -1046,9 +1054,10 @@ impl<'w> ServerCtx<'w> {
         Ok(self.spawn_in_slot(edict))
     }
 
-    /// Allocates the entity for a client, in one of the reserved slots.
-    pub fn alloc_uninitialized_reserved(&mut self) -> Result<Entity, ServerError> {
-        let edict = self.edicts().reserved_slot().ok_or(world::EntityError::NoVacantSlots)?;
+    /// Allocates the entity for the client in `slot`. Like in Quake, its edict number is always
+    /// one more than the slot. Fails if the client has an entity already.
+    pub fn alloc_uninitialized_reserved(&mut self, slot: usize) -> Result<Entity, ServerError> {
+        let edict = self.edicts().reserved_slot(slot).ok_or(world::EntityError::NoVacantSlots)?;
         Ok(self.spawn_in_slot(edict))
     }
 
@@ -1329,7 +1338,7 @@ impl ServerCtx<'_> {
 
         let client_entity = match restored_entity {
             Some(entity) => entity,
-            None => self.alloc_uninitialized_reserved()?,
+            None => self.alloc_uninitialized_reserved(slot)?,
         };
 
         let spawn_params = {
@@ -1966,13 +1975,31 @@ pub mod systems {
 
         world.resource_mut::<Session>().state = SessionState::Active;
 
+        #[cfg(not(target_family = "wasm"))]
+        remote::sign_on_all(world);
+        #[cfg(not(target_family = "wasm"))]
+        if remote::is_remote(world, seismon_core::net::LOCAL_CLIENT_ID) {
+            return Ok(());
+        }
+
+        let packet = sign_on_packet(world);
+        let payload = server_payload(world, world.resource::<Session>().server, packet);
+        world.write_message(ServerMessage { client_id: 0, kind: MessageKind::Reliable, payload });
+
+        Ok(())
+    }
+
+    /// What a client needs to enter the current level, whether it has just started or has been
+    /// running for a while. Equivalent to `SV_SendServerinfo`.
+    pub(super) fn sign_on_packet(world: &mut World) -> ServerMessageBuf {
         let coop = ServerCtx::new(world).registry().read_cvar::<f32>("coop").unwrap_or_default();
         let game_type = if coop != 0. { GameType::CoOp } else { GameType::Deathmatch };
 
         // Set the message sent to the client from QuakeC
         let level_title = {
             let ctx = ServerCtx::new(world);
-            ctx.info(ctx.worldspawn())?.message.as_bytes().unwrap_or_default().to_vec().into()
+            let message = ctx.info(ctx.worldspawn()).map(|info| info.message.clone());
+            message.unwrap_or_default().as_bytes().unwrap_or_default().to_vec().into()
         };
 
         let session = world.resource::<Session>();
@@ -2009,10 +2036,7 @@ pub mod systems {
 
         packet.append(&level.init);
 
-        let payload = server_payload(world, session.server, packet);
-        world.write_message(ServerMessage { client_id: 0, kind: MessageKind::Reliable, payload });
-
-        Ok(())
+        packet
     }
 
     pub fn server_update(

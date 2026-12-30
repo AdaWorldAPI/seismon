@@ -6,7 +6,6 @@ pub mod menu;
 use std::{path::PathBuf, sync::Arc};
 
 use bevy::{
-    audio::AudioPlugin,
     camera::{Exposure, Hdr},
     core_pipeline::tonemapping::Tonemapping,
     image::{ImageFilterMode, ImageSamplerDescriptor},
@@ -120,6 +119,8 @@ pub fn build_client_app(config: ClientAppConfig) -> App {
                 present_mode,
                 // Tells wasm not to override default event handling, like F5, Ctrl+R etc.
                 prevent_default_event_handling: false,
+                canvas: cfg!(target_family = "wasm").then(|| "#game".into()),
+                fit_canvas_to_parent: true,
                 ..default()
             }),
             ..default()
@@ -129,6 +130,7 @@ pub fn build_client_app(config: ClientAppConfig) -> App {
             filter: "wgpu=error,bevy_asset=off".into(),
             ..Default::default()
         })
+        .set(AssetPlugin { meta_check: bevy::asset::AssetMetaCheck::Never, ..default() })
         .set(ImagePlugin::default().with_default_sampler(ImageSamplerDescriptor {
             mag_filter: ImageFilterMode::Nearest,
             min_filter: ImageFilterMode::Linear,
@@ -141,8 +143,7 @@ pub fn build_client_app(config: ClientAppConfig) -> App {
         None => default_plugins,
     };
 
-    let default_plugins =
-        default_plugins.disable::<AudioPlugin>().add_group(bevy_seedling::SeedlingPlugins);
+    let default_plugins = default_plugins.add_group(bevy_seedling::SeedlingPlugins);
 
     let games = game_dirs(&base_dir, game.as_deref());
 
@@ -364,7 +365,12 @@ pub fn stuff_cmds(args: &[String]) -> Vec<Cmd> {
                     }
 
                     cmd.push(' ');
-                    cmd.push_str(arg);
+                    // Outside of quotes, `//` starts a comment, e.g. in `+connect ws://host`.
+                    if arg.contains("//") && !arg.contains('"') {
+                        cmd.push_str(&format!("\"{arg}\""));
+                    } else {
+                        cmd.push_str(arg);
+                    }
                 } else {
                     break;
                 }

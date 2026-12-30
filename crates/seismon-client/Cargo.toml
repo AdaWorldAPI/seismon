@@ -34,6 +34,7 @@ bevy_seedling.workspace = true
 bitvec.workspace = true
 chrono.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 futures-byteorder.workspace = true
 hashbrown.workspace = true
 image.workspace = true
@@ -51,6 +52,10 @@ snafu.workspace = true
 strum.workspace = true
 strum_macros.workspace = true
 wgpu.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# `rand` gets its seeds from the browser.
+getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 # The CSQC tests check that the core builtins are shared with the server's QuakeC.
