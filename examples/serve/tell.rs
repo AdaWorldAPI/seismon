@@ -73,11 +73,12 @@ impl Listener {
         while let Some(end) = self.said.iter().position(|b| *b == b'\n') {
             let line = self.said.drain(..=end).collect::<Vec<_>>();
             let line = serde_json::from_slice::<serde_json::Value>(&line)?;
-            let Some(theirs) = line["shots"].as_object() else {
-                want = Some(line["want"].as_u64().ok_or(ErrorKind::InvalidData)?);
-                continue;
-            };
-            for (weapon, shot) in theirs {
+            let (decided, theirs) = (line["want"].as_u64(), line["shots"].as_object());
+            if decided.is_none() && theirs.is_none() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            want = decided.or(want);
+            for (weapon, shot) in theirs.into_iter().flatten() {
                 let weapon = weapon.parse().map_err(|_| ErrorKind::InvalidData)?;
                 let of = |name: &str| shot[name].as_f64().map(|v| v as f32);
                 let known =
@@ -85,7 +86,8 @@ impl Listener {
                 let (Some(ahead), Some(up), Some(falls), Some(reach), Some(seen)) = known else {
                     return Err(ErrorKind::InvalidData.into());
                 };
-                shots.hear(weapon, Shot { ahead, up, falls, reach, seen: seen as u32 });
+                let seen = seen.try_into().unwrap_or(u32::MAX);
+                shots.hear(weapon, Shot { ahead, up, falls, reach, seen });
             }
         }
         if self.said.len() > LONGEST { Err(ErrorKind::InvalidData.into()) } else { Ok(want) }
