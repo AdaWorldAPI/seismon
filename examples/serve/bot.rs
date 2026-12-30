@@ -2,6 +2,8 @@
 //! is before its eyes, a moment later, and it aims with an error.
 //!
 //! While nobody is in sight it fetches whatever helps most for the time it takes to walk there.
+//!
+//! Somebody else can decide what it is after, see [`Want`]. How it walks and aims stays its own.
 
 use std::{
     cmp::Reverse,
@@ -300,8 +302,89 @@ impl Dice {
     }
 }
 
+/// What a player can be after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Fight whoever is in sight, or go where somebody was seen last.
+    Fight,
+    /// Get away from them, out of sight.
+    Away,
+    /// Fetch the nearest one that helps.
+    Fetch(Kind),
+    /// Look for somebody.
+    Look,
+}
+
+/// Kinds of things that can be fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Health,
+    Armor,
+    Weapon,
+    Ammo,
+}
+
+pub const KINDS: [Kind; 4] = [Kind::Health, Kind::Armor, Kind::Weapon, Kind::Ammo];
+
+impl Want {
+    /// The numbers by which others name them. Any other lets the player decide.
+    pub fn from_number(number: u64) -> Option<Want> {
+        Some(match number {
+            1 => Want::Fight,
+            2 => Want::Away,
+            3..=6 => Want::Fetch(KINDS[number as usize - 3]),
+            7 => Want::Look,
+            _ => return None,
+        })
+    }
+}
+
+impl Kind {
+    fn of(class: &str) -> Option<Kind> {
+        Some(match class {
+            "item_health" => Kind::Health,
+            "item_armor1" | "item_armor2" | "item_armorInv" => Kind::Armor,
+            "item_shells" | "item_spikes" | "item_rockets" | "item_cells" => Kind::Ammo,
+            _ if class.starts_with("weapon_") => Kind::Weapon,
+            _ => return None,
+        })
+    }
+}
+
+/// A place, and which way somebody looks there: up or down and around, in degrees.
+pub type Pose = (Vec3, f32, f32);
+
+/// What it knows that matters for what to do next.
+#[derive(Debug, Clone, Copy)]
+pub struct Situation {
+    /// Where it is, and which way it looks: up or down and around, in degrees.
+    pub at: Pose,
+    /// The same of the one in sight.
+    pub foe: Option<Pose>,
+    /// How far away the one in sight is.
+    pub sees: Option<f32>,
+    /// For how long the one seen last has been out of sight, in seconds.
+    pub lost: Option<f32>,
+    /// How good its best weapon is that has something to shoot, from 0 to 5.
+    pub armed: f32,
+    /// How long it takes to fetch the nearest of each of [`KINDS`] that helps, in seconds, and
+    /// where it is.
+    pub ways: [Option<(f32, Vec3)>; 4],
+}
+
+/// For how long a decision counts if no other comes, in seconds.
+const DECIDED: f32 = 3.;
+
 pub struct Bot {
     slot: u16,
+    /// What somebody else decided, and when.
+    want: Option<(Want, f32)>,
+    /// What the path is for.
+    path_for: Option<Want>,
+    /// Where somebody was seen last, and when. Unlike `last` it isn't used up.
+    known: Option<(Vec3, f32)>,
+    /// The one in sight.
+    facing: Option<Pose>,
     way: Way,
     things: Vec<Thing>,
     looked: f32,
@@ -336,6 +419,10 @@ impl Bot {
         }
         Some(Bot {
             slot,
+            want: None,
+            path_for: None,
+            known: None,
+            facing: None,
             way,
             things,
             looked: 0.,
@@ -410,6 +497,58 @@ impl Bot {
         }
     }
 
+    /// Lets it be after this from now on. Without one it decides by itself.
+    pub fn decide(&mut self, want: Option<Want>, now: f32) {
+        self.want = want.map(|want| (want, now));
+    }
+
+    /// The nearest of the things of this kind that help: how far it is, its spot and edict.
+    fn nearest(
+        &self,
+        me: &Player,
+        now: f32,
+        at: Key,
+        cost: &BTreeMap<Key, f32>,
+        kind: Kind,
+    ) -> Option<(f32, Key, u16)> {
+        self.things
+            .iter()
+            .filter(|t| t.there && Kind::of(&t.class) == Some(kind))
+            .filter(|t| self.avoid.get(&t.edict).is_none_or(|until| *until < now))
+            .filter(|t| self.gain(me, &t.class) > 0.)
+            .filter_map(|t| {
+                let spot = self.way.near(t.middle, 60.).filter(|spot| *spot != at)?;
+                Some((*cost.get(&spot)?, spot, t.edict))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// How things are for it, if it is alive.
+    pub fn situation(&self, world: &World, now: f32) -> Option<Situation> {
+        let me = Player::in_slot(world, self.slot).filter(Player::alive)?;
+        let known = self.known.filter(|(_, when)| now >= *when);
+        let far = known.map(|(p, _)| p.distance(me.origin));
+        let (_, bit) = Self::choose(&me, 300.);
+        let ways = match self.way.near(me.origin, 900.) {
+            Some(at) => {
+                let (cost, _) = self.way.all(at, 3000.);
+                KINDS.map(|kind| {
+                    let (far, spot, _) = self.nearest(&me, now, at, &cost, kind)?;
+                    Some((far / RUN, self.way.at[&spot]))
+                })
+            }
+            None => [None; 4],
+        };
+        Some(Situation {
+            at: (me.origin, self.pitch, self.yaw),
+            foe: self.facing.filter(|_| self.seen > NOTICE),
+            sees: far.filter(|_| self.seen > NOTICE),
+            lost: known.filter(|_| self.seen == 0.).map(|(_, when)| now - when),
+            armed: WEAPONS.iter().find(|w| w.1 == bit).map_or((bit == 1) as u8 as f32, |w| w.2),
+            ways,
+        })
+    }
+
     /// The weapon to use at this distance, as its impulse and item bit.
     fn choose(me: &Player, far: f32) -> (u32, u32) {
         let [shells, nails, rockets, cells] = me.ammo;
@@ -427,54 +566,117 @@ impl Bot {
         .map_or((1, 4096), |(bit, impulse, _)| (impulse, bit))
     }
 
+    /// Looks through the eyes of whoever is in its slot without playing, so that
+    /// [`Bot::situation`] tells how things are for them.
+    pub fn watch(&mut self, world: &mut World, slots: u16, now: f32, dt: f32) {
+        if let Some(angles) = parity::edict_angles(world, self.slot + 1) {
+            // A body leans a third as much as it looks up or down.
+            (self.pitch, self.yaw) = (-3. * angles.x, angles.y);
+        }
+        match Player::in_slot(world, self.slot).filter(Player::alive) {
+            Some(me) => {
+                self.look(world, slots, &me, now, dt);
+            }
+            None => (self.seen, self.known) = (0., None),
+        }
+    }
+
     /// What it does for the next `dt` seconds.
     pub fn think(&mut self, world: &mut World, slots: u16, now: f32, dt: f32) -> Option<ClientCmd> {
         let me = Player::in_slot(world, self.slot)?;
         if !me.alive() {
             self.path.clear();
             self.seen = 0.;
+            self.known = None;
             return Some(self.cmd(dt, 0., 0., false, (now * 4.) as i32 % 2 == 0, 0));
         }
+        let foe = self.look(world, slots, &me, now, dt);
+        Some(self.act(&ServerCtx::new(world), &me, foe.as_ref(), now, dt))
+    }
+
+    /// Whoever it notices.
+    fn look(
+        &mut self,
+        world: &mut World,
+        slots: u16,
+        me: &Player,
+        now: f32,
+        dt: f32,
+    ) -> Option<Player> {
         if now - self.looked > 0.25 || now < self.looked {
             (self.things, self.looked) = (things(world), now);
         }
 
         // Whoever is nearest of those in the open, and before its eyes unless it is fighting.
         let others = (0..slots).filter(|slot| *slot != self.slot);
-        let others = others.filter_map(|slot| Player::in_slot(world, slot)).collect::<Vec<_>>();
+        let others = others.filter_map(|slot| Some((slot, Player::in_slot(world, slot)?)));
+        let others = others.collect::<Vec<_>>();
         let ctx = ServerCtx::new(world);
         let foe = others
             .iter()
-            .filter(|foe| foe.alive())
-            .filter(|foe| {
+            .filter(|(_, foe)| foe.alive())
+            .filter(|(_, foe)| {
                 let ahead = turn(self.yaw, yaw(me.eyes, foe.origin)).abs() < SIGHT;
                 (ahead || self.seen > NOTICE) && trace(&ctx, me.eyes, foe.eyes, true).ratio >= 1.
             })
-            .min_by(|a, b| a.origin.distance(me.origin).total_cmp(&b.origin.distance(me.origin)));
+            .min_by(|(_, a), (_, b)| {
+                a.origin.distance(me.origin).total_cmp(&b.origin.distance(me.origin))
+            })
+            .copied();
+        self.facing = foe.map(|(slot, foe)| {
+            let angles = parity::edict_angles(ctx.world, slot + 1).unwrap_or_default();
+            (foe.origin, -3. * angles.x, angles.y)
+        });
+        let foe = foe.map(|(_, foe)| foe);
         match foe {
             Some(foe) => {
                 self.seen += dt;
                 self.last = Some((foe.origin, now));
+                self.known = self.last;
             }
             None => self.seen = 0.,
         }
-        if let Some(foe) = foe
-            && self.seen > NOTICE
-        {
-            return Some(self.fight(&me, foe, dt));
-        }
-        if self.path.is_empty() && self.seen == 0. {
-            self.plan(&me, now);
-        }
-        Some(self.walk(&me, now, dt))
+        foe.filter(|_| self.seen > NOTICE)
     }
 
-    fn fight(&mut self, me: &Player, foe: &Player, dt: f32) -> ClientCmd {
+    fn act(
+        &mut self,
+        ctx: &ServerCtx,
+        me: &Player,
+        foe: Option<&Player>,
+        now: f32,
+        dt: f32,
+    ) -> ClientCmd {
+        let want = self.want.filter(|(_, when)| (0. ..DECIDED).contains(&(now - when)));
+        let Some((want, _)) = want else {
+            if let Some(foe) = foe {
+                return self.fight(me, foe, dt);
+            }
+            if self.path.is_empty() && self.seen == 0. {
+                self.plan(me, now);
+            }
+            return self.walk(me, now, dt);
+        };
+
+        if let Some(foe) = foe
+            && matches!(want, Want::Fight | Want::Look)
+        {
+            return self.fight(me, foe, dt);
+        }
+        if self.path.is_empty() || self.path_for != Some(want) {
+            self.plan_for(me, ctx, now, want);
+        }
+        // It shoots while it goes, if somebody is before it.
+        let Some(foe) = foe else { return self.walk(me, now, dt) };
+        let (attack, impulse, _) = self.aim(me, foe, dt);
+        let (fwd, side, jump) = self.steps(me, now, dt);
+        self.cmd(dt, fwd, side, attack, jump, impulse)
+    }
+
+    /// Aims, and returns whether to shoot, the weapon to change to and how to move for it.
+    fn aim(&mut self, me: &Player, foe: &Player, dt: f32) -> (bool, u32, f32) {
         if self.dice.now(3., dt) {
             self.off = (self.dice.bell(MISS), self.dice.bell(MISS / 2.));
-        }
-        if self.dice.now(0.8, dt) {
-            self.side = -self.side;
         }
         let aim = foe.origin + Vec3::Z * 6.;
         let far = me.eyes.distance(aim);
@@ -482,8 +684,55 @@ impl Bot {
         let (impulse, bit) = Self::choose(me, far);
         let ready = me.weapon == bit;
         let fwd = if far > 400. || bit == 4096 { RUN } else { 0. };
+        (on && ready, if ready { 0 } else { impulse }, fwd)
+    }
+
+    fn fight(&mut self, me: &Player, foe: &Player, dt: f32) -> ClientCmd {
+        if self.dice.now(0.8, dt) {
+            self.side = -self.side;
+        }
+        let (attack, impulse, fwd) = self.aim(me, foe, dt);
         self.path.clear();
-        self.cmd(dt, fwd, RUN * self.side, on && ready, false, if ready { 0 } else { impulse })
+        self.cmd(dt, fwd, RUN * self.side, attack, false, impulse)
+    }
+
+    /// The way to what somebody else decided. If there is none it goes anywhere.
+    fn plan_for(&mut self, me: &Player, ctx: &ServerCtx, now: f32, want: Want) {
+        self.stuck = 0.;
+        self.heading_for = None;
+        self.path.clear();
+        self.path_for = Some(want);
+        let Some(at) = self.way.near(me.origin, 900.) else { return };
+        let (cost, from) = self.way.all(at, 3000.);
+        let goal = match want {
+            Want::Fetch(kind) => self.nearest(me, now, at, &cost, kind).map(|(_, spot, edict)| {
+                self.heading_for = Some(edict);
+                spot
+            }),
+            Want::Fight => self
+                .known
+                .and_then(|(p, _)| self.way.near(p, 90.))
+                .filter(|spot| *spot != at && cost.contains_key(spot)),
+            Want::Away => self.known.and_then(|(from, _)| {
+                let near = cost.iter().filter(|(_, far)| (150. ..1500.).contains(*far));
+                let near = near.map(|(spot, _)| *spot).collect::<Vec<_>>();
+                let some = (0..40).filter_map(|_| {
+                    near.get((self.dice.roll() * near.len() as f32) as usize).copied()
+                });
+                let worth = |spot: &Key| {
+                    let p = self.way.at[spot];
+                    let hidden = trace(ctx, from, p + Vec3::Z * 22., true).ratio < 1.;
+                    p.distance(from) + if hidden { 600. } else { 0. } - cost[spot] * 0.3
+                };
+                some.collect::<Vec<_>>().into_iter().max_by(|a, b| worth(a).total_cmp(&worth(b)))
+            }),
+            Want::Look => None,
+        };
+        let goal = goal.unwrap_or_else(|| {
+            let any = cost.keys().copied().collect::<Vec<_>>();
+            any.get((self.dice.roll() * any.len() as f32) as usize).copied().unwrap_or(at)
+        });
+        self.path = self.way.back(&from, goal);
     }
 
     /// Decides where to go: to what helps most for the time it takes, else to where somebody was
@@ -522,6 +771,17 @@ impl Bot {
     }
 
     fn walk(&mut self, me: &Player, now: f32, dt: f32) -> ClientCmd {
+        self.arrive(me);
+        if !self.path.is_empty() {
+            let ahead = self.path[self.path.len().min(4) - 1];
+            self.turn_to(yaw(me.origin, ahead), 0., dt);
+        }
+        let (fwd, side, jump) = self.steps(me, now, dt);
+        self.cmd(dt, fwd, side, false, jump, 0)
+    }
+
+    /// Leaves out the spots of the path that it has reached.
+    fn arrive(&mut self, me: &Player) {
         while let Some(to) = self.path.first()
             && (to.truncate().distance(me.origin.truncate()) < CELL)
             && (to.z - me.origin.z).abs() < 60.
@@ -529,6 +789,11 @@ impl Bot {
             self.path.remove(0);
             self.stuck = 0.;
         }
+    }
+
+    /// How to move along the path, wherever it looks: forward, to the side and whether to jump.
+    fn steps(&mut self, me: &Player, now: f32, dt: f32) -> (f32, f32, bool) {
+        self.arrive(me);
         self.stuck += dt;
         if self.stuck > 2.5 {
             if let Some(edict) = self.heading_for.take() {
@@ -537,13 +802,11 @@ impl Bot {
             self.path.clear();
             self.stuck = 0.;
         }
-        let Some(&to) = self.path.first() else { return self.cmd(dt, 0., 0., false, false, 0) };
-        let ahead = self.path[self.path.len().min(4) - 1];
-        self.turn_to(yaw(me.origin, ahead), 0., dt);
+        let Some(&to) = self.path.first() else { return (0., 0., false) };
         let off = (yaw(me.origin, to) - self.yaw).to_radians();
         let up = to.z - me.origin.z > STEP && to.truncate().distance(me.origin.truncate()) < 70.;
         // Once a second, if it doesn't get on.
         let jump = up || self.stuck > 1. && self.stuck % 1. < dt;
-        self.cmd(dt, RUN * off.cos(), -RUN * off.sin(), false, jump, 0)
+        (RUN * off.cos(), -RUN * off.sin(), jump)
     }
 }
