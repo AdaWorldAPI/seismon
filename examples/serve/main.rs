@@ -183,7 +183,7 @@ fn main() {
                     due.and_then(|()| eyes.situation(world, now))
                 });
                 teller.tell(world, SLOTS, time, [first, second]);
-                let waits = practice.is_some() && (first.is_some() || second.is_some());
+                let waits = practice.is_some() && first.is_some();
                 if let Some(want) = teller.want(if waits { PATIENCE } else { Duration::ZERO }) {
                     bot.decide(bot::Want::from_number(want), now);
                 }
