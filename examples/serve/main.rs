@@ -198,9 +198,10 @@ fn main() {
                     eyes.watch(world, SLOTS, now, TICK.as_secs_f32());
                     due.and_then(|()| eyes.situation(world, now))
                 });
-                teller.tell(world, SLOTS, time, [first, second]);
+                teller.tell(world, SLOTS, time, [first, second], &bot.shots);
                 let waits = practice.is_some() && first.is_some();
-                if let Some(want) = teller.want(if waits { PATIENCE } else { Duration::ZERO }) {
+                let patience = if waits { PATIENCE } else { Duration::ZERO };
+                if let Some(want) = teller.want(patience, &mut bot.shots) {
                     bot.decide(bot::Want::from_number(want), now);
                 }
             }
