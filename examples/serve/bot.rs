@@ -55,6 +55,12 @@ const WEAPONS: [(&str, u32, f32); 6] = [
     ("weapon_lightning", 64, 5.),
 ];
 
+/// Item bits of what armor it wears, and the share of the damage that this takes.
+const ARMORS: [(u32, f32); 3] = [(8192, 0.3), (16384, 0.6), (32768, 0.8)];
+
+/// The most of each kind of ammo that a player can carry, in the order of [`Player::ammo`].
+const MOST_AMMO: [f32; 4] = [100., 200., 100., 100.];
+
 type Key = (i32, i32, i32);
 
 fn key(p: Vec3) -> Key {
@@ -479,17 +485,21 @@ impl Bot {
     /// How much this helps it now.
     fn gain(&self, me: &Player, class: &str) -> f32 {
         let best = WEAPONS.iter().filter(|w| me.items & w.1 != 0).map(|w| w.2).fold(1., f32::max);
-        let armor = |points: f32| PER_HEALTH * (points - me.armor * 0.5).max(0.);
+        let worn = ARMORS.iter().find(|a| me.items & a.0 != 0).map_or(0., |a| a.1);
+        // Armor that is no better than what is left of its own can't be picked up.
+        let armor = |points: f32| PER_HEALTH * (points - me.armor * worn).max(0.);
+        let ammo =
+            |kind: usize, more: f32| PER_AMMO * (MOST_AMMO[kind] - me.ammo[kind]).clamp(0., more);
         match class {
             "item_health" => PER_HEALTH * (100. - me.health).clamp(0., 25.),
             // Their points times the share of the damage that they take.
             "item_armor1" => armor(30.),
             "item_armor2" => armor(90.),
             "item_armorInv" => armor(160.),
-            "item_shells" => PER_AMMO * 20.,
-            "item_spikes" => PER_AMMO * 25.,
-            "item_rockets" => PER_AMMO * 5.,
-            "item_cells" => PER_AMMO * 6.,
+            "item_shells" => ammo(0, 20.),
+            "item_spikes" => ammo(1, 25.),
+            "item_rockets" => ammo(2, 5.),
+            "item_cells" => ammo(3, 6.),
             _ => WEAPONS.iter().find(|w| w.0 == class).map_or(0., |(_, bit, rank)| {
                 let new = if me.items & bit == 0 { PER_AMMO * 25. } else { 0. };
                 PER_RANK * (rank - best).max(0.) + new
