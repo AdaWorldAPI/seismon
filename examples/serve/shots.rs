@@ -23,6 +23,9 @@ const COUNTS: f32 = 20.;
 /// wasn't hurt by it, in units.
 const HIT: f32 = 40.;
 const FAR: f32 = 200.;
+/// How much one shot changes what is known of how far they hurt. Something else may have hurt
+/// somebody just then, or a wall may have kept it off.
+const MOVES: f32 = 0.3;
 /// For so long at most somebody goes on as they do, in seconds.
 const GOES_ON: f32 = 1.;
 
@@ -37,7 +40,7 @@ pub struct Shot {
     pub up: f32,
     /// How fast they fall faster, in units a second squared.
     pub falls: f32,
-    /// The furthest from where one ended that it still hurt somebody, in units.
+    /// About how far from where one ends it still hurts, in units.
     pub reach: f32,
     /// How many were watched.
     pub seen: u32,
@@ -46,7 +49,8 @@ pub struct Shot {
 /// A shot in the air.
 #[derive(Debug, Clone)]
 struct Flight {
-    weapon: u32,
+    /// `None` if it can't be told which one shot it.
+    weapon: Option<u32>,
     /// Which way one looked: ahead and up.
     look: (Vec3, Vec3),
     /// Where it was, and when.
@@ -117,25 +121,31 @@ impl Shots {
     }
 
     /// Watches the shots in the air: each by its number, and where it is. `weapon`, `yaw` and
-    /// `pitch` are those of who shoots them, and `hurt` is where others are who were just hurt.
-    /// Returns the weapon of which something is known for the first time.
+    /// `pitch` are those of who shoots them; without a weapon it isn't clear which one it was.
+    /// `others` is where others are, and whether they were just hurt. Returns the weapon of which something is
+    /// known for the first time.
     pub fn watch(
         &mut self,
         now: f32,
-        (weapon, yaw, pitch): (u32, f32, f32),
+        (weapon, yaw, pitch): (Option<u32>, f32, f32),
         air: &[(u16, Vec3)],
-        hurt: &[Vec3],
+        others: &[(Vec3, bool)],
     ) -> Option<u32> {
         let mut new = None;
         let gone = |id: &u16| !air.iter().any(|(other, _)| other == id);
         let ended =
             self.flying.extract_if(.., |id, _| gone(id)).map(|(_, f)| f).collect::<Vec<_>>();
         // Of several it can't be told which one hurt somebody.
-        if let ([flight], [place]) = (&ended[..], hurt)
-            && let Some(shot) = self.known.get_mut(&flight.weapon)
-            && (HIT..FAR).contains(&place.distance(flight.last))
+        if let [flight] = &ended[..]
+            && let Some(shot) = flight.weapon.and_then(|weapon| self.known.get_mut(&weapon))
         {
-            shot.reach = shot.reach.max(place.distance(flight.last));
+            for (place, hurt) in others {
+                let far = place.distance(flight.last);
+                // Hurt further away than thought, or nearer and not hurt.
+                if (HIT..FAR).contains(&far) && *hurt == (far > shot.reach) {
+                    shot.reach += MOVES * (far - shot.reach);
+                }
+            }
         }
         for flight in &ended {
             new = self.learn(flight).or(new);
@@ -166,14 +176,15 @@ impl Shots {
     }
 
     fn learn(&mut self, flight: &Flight) -> Option<u32> {
+        let weapon = flight.weapon?;
         let (left, falls) = flight.curve()?;
-        let shot = self.known.entry(flight.weapon).or_default();
+        let shot = self.known.entry(weapon).or_default();
         shot.seen += 1;
         let part = 1. / (shot.seen as f32).min(COUNTS);
         shot.ahead += part * (left.dot(flight.look.0) - shot.ahead);
         shot.up += part * (left.dot(flight.look.1) - shot.up);
         shot.falls += part * (falls - shot.falls);
-        (shot.seen == 1).then_some(flight.weapon)
+        (shot.seen == 1).then_some(weapon)
     }
 
     /// Where to look to hit somebody with this weapon, up or down and around in degrees, and how
@@ -233,10 +244,10 @@ mod tests {
             for tick in 0..20 {
                 let t = tick as f32 * TICK;
                 let air = [(100 + n, flies(how, yaw, pitch, t))];
-                let new = known.watch(n as f32 * 5. + t, (weapon, yaw, pitch), &air, &[]);
+                let new = known.watch(n as f32 * 5. + t, (Some(weapon), yaw, pitch), &air, &[]);
                 assert_eq!(new.is_some(), n == 0 && tick == 13, "{n} {tick}");
             }
-            known.watch(n as f32 * 5. + 1., (weapon, yaw, pitch), &[], &[]);
+            known.watch(n as f32 * 5. + 1., (Some(weapon), yaw, pitch), &[], &[]);
         }
         known
     }
@@ -262,10 +273,10 @@ mod tests {
         for tick in 0..12 {
             // It comes back from a wall.
             let x = 1000. * TICK * if tick < 6 { tick } else { 12 - tick } as f32;
-            known.watch(tick as f32 * TICK, (ROCKET, 0., 0.), &[(100, Vec3::X * x)], &[]);
+            known.watch(tick as f32 * TICK, (Some(ROCKET), 0., 0.), &[(100, Vec3::X * x)], &[]);
         }
-        known.watch(1., (ROCKET, 0., 0.), &[(101, Vec3::X)], &[]);
-        known.watch(2., (ROCKET, 0., 0.), &[], &[]);
+        known.watch(1., (Some(ROCKET), 0., 0.), &[(101, Vec3::X)], &[]);
+        known.watch(2., (Some(ROCKET), 0., 0.), &[], &[]);
         assert_eq!(known.of(ROCKET), None);
     }
 
@@ -283,6 +294,19 @@ mod tests {
         }
         let all = known.all().map(|(weapon, shot)| (weapon, shot.seen)).collect::<Vec<_>>();
         assert_eq!(all, [(ROCKET, 3)]);
+    }
+
+    #[test]
+    fn a_shot_of_who_knows_which_weapon_teaches_nothing() {
+        let mut known = Shots::default();
+        for tick in 0..20 {
+            // By then it is clear what is held, but not what shot this.
+            let weapon = (tick > 2).then_some(1);
+            let t = tick as f32 * TICK;
+            known.watch(t, (weapon, 0., 0.), &[(100, Vec3::X * 1000. * t)], &[]);
+        }
+        known.watch(1., (Some(1), 0., 0.), &[], &[]);
+        assert_eq!(known.all().count(), 0);
     }
 
     #[test]
@@ -312,18 +336,36 @@ mod tests {
         }
     }
 
+    /// Ends a shot at 300 ahead so far beside somebody, who is hurt by it or not.
+    fn ends(known: &mut Shots, beside: f32, hurt: bool) -> f32 {
+        known.watch(50., (Some(ROCKET), 0., 0.), &[(7, Vec3::X * 300.)], &[]);
+        let other = Vec3::new(300., beside, 0.);
+        known.watch(50.1, (Some(ROCKET), 0., 0.), &[], &[(other, hurt)]);
+        known.of(ROCKET).unwrap().reach
+    }
+
     #[test]
     fn how_far_it_hurts_is_learned_where_it_ends() {
         let mut known = watched(ROCKET, (1000., 0., 0.), 1);
-        let air = |x: f32| [(7, Vec3::X * x)];
-        for (off, reach) in [(90., 90.), (60., 90.), (20., 90.), (500., 90.), (110., 110.)] {
-            known.watch(50., (ROCKET, 0., 0.), &air(300.), &[]);
-            known.watch(50.1, (ROCKET, 0., 0.), &[], &[Vec3::new(300., off, 0.)]);
-            assert!(close(known.of(ROCKET).unwrap().reach, reach, 0.1), "{off}");
+        // One that hurts within 160.
+        for n in 0..60 {
+            let beside = 45. + (n * 37 % 150) as f32;
+            ends(&mut known, beside, beside < 160.);
         }
+        let reach = known.of(ROCKET).unwrap().reach;
+        assert!((130. ..165.).contains(&reach), "{reach}");
+        // A hit says nothing, and neither does what happens far away.
+        assert!(ends(&mut known, 20., true) == reach && ends(&mut known, 500., true) == reach);
         // Two ended at once, so it could have been either.
-        known.watch(60., (ROCKET, 0., 0.), &[(7, Vec3::ZERO), (8, Vec3::X * 300.)], &[]);
-        known.watch(60.1, (ROCKET, 0., 0.), &[], &[Vec3::Y * 190.]);
-        assert!(close(known.of(ROCKET).unwrap().reach, 110., 0.1));
+        known.watch(60., (Some(ROCKET), 0., 0.), &[(7, Vec3::ZERO), (8, Vec3::X * 300.)], &[]);
+        known.watch(60.1, (Some(ROCKET), 0., 0.), &[], &[(Vec3::Y * 190., true)]);
+        assert_eq!(known.of(ROCKET).unwrap().reach, reach);
+    }
+
+    #[test]
+    fn hurt_by_something_else_once_is_forgotten() {
+        let mut known = watched(ROCKET, (1000., 0., 0.), 1);
+        assert!(close(ends(&mut known, 164., true), 49., 1.));
+        assert!((0..5).map(|_| ends(&mut known, 45., false)).last().unwrap() < 46.);
     }
 }

@@ -182,8 +182,8 @@ fn line(
     line.push(']');
     if of.iter().any(Option::is_some) {
         let all = shots.all().map(|(weapon, Shot { ahead, up, falls, reach, seen })| {
-            let flies = format!("\"ahead\":{ahead:.1},\"up\":{up:.1},\"falls\":{falls:.1}");
-            format!("\"{weapon}\":{{{flies},\"reach\":{reach:.1},\"seen\":{seen}}}")
+            let flies = format!("\"ahead\":{ahead},\"up\":{up},\"falls\":{falls}");
+            format!("\"{weapon}\":{{{flies},\"reach\":{reach},\"seen\":{seen}}}")
         });
         let _ = write!(line, ",\"shots\":{{{}}}", all.collect::<Vec<_>>().join(","));
     }

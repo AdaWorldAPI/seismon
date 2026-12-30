@@ -48,6 +48,9 @@ const PACE_FROM: f32 = 0.1;
 const BLAST: f32 = 60.;
 /// How things that are shot move: flying, or bouncing (`MOVETYPE_FLYMISSILE`, `MOVETYPE_BOUNCE`).
 const SHOT: [f32; 2] = [9., 10.];
+/// For so long it has to hold a weapon for a shot to be of it, in seconds. With the last nail the
+/// game changes to another one at once.
+const HOLDS: f32 = 0.25;
 /// For how long after shooting it watches its shots, in seconds.
 const WATCHES: f32 = 5.;
 
@@ -423,6 +426,8 @@ pub struct Bot {
     pub shots: Shots,
     /// When it shot last.
     shot: f32,
+    /// What weapon it holds, and since when.
+    holds: (u32, f32),
     /// How the others were at the last tick.
     others: Vec<(u16, f32)>,
     /// Where the one in sight was in the last moments, and when.
@@ -464,6 +469,7 @@ impl Bot {
             dice: Dice(seed | 1),
             shots: Shots::default(),
             shot: f32::NEG_INFINITY,
+            holds: (0, 0.),
             others: Vec::new(),
             trail: VecDeque::new(),
         })
@@ -635,13 +641,17 @@ impl Bot {
         let others = others.collect::<Vec<_>>();
         let was = std::mem::take(&mut self.others);
         self.others = others.iter().map(|(slot, p)| (*slot, p.health + p.armor)).collect();
+        if self.holds.0 != me.weapon || now < self.holds.1 {
+            self.holds = (me.weapon, now);
+        }
         if !(0. ..WATCHES).contains(&(now - self.shot)) {
             return;
         }
-        let hurt = others
-            .iter()
-            .filter(|(slot, p)| was.iter().any(|(s, had)| s == slot && *had > p.health + p.armor));
-        let hurt = hurt.map(|(_, p)| p.origin).collect::<Vec<_>>();
+        let around = others.iter().filter_map(|(slot, p)| {
+            let (_, had) = was.iter().find(|(s, had)| s == slot && *had > 0.)?;
+            Some((p.origin, *had > p.health + p.armor))
+        });
+        let around = around.collect::<Vec<_>>();
         let ctx = ServerCtx::new(world);
         let Some(mine) = ctx.edicts().get(self.slot + 1) else { return };
         let edicts = ctx.edicts().iter().map(|(edict, _)| edict).filter(|edict| *edict > slots);
@@ -651,8 +661,9 @@ impl Bot {
                 && matches!(parity::edict_field(world, *edict, "owner"), Ok(QcValue::Entity(e)) if e == mine)
         });
         let air = air.map(|edict| (edict, vector(world, edict, "origin"))).collect::<Vec<_>>();
-        let look = (me.weapon, self.yaw, self.pitch);
-        if let Some(weapon) = self.shots.watch(now, look, &air, &hurt) {
+        let weapon = (now - self.holds.1 >= HOLDS).then_some(me.weapon);
+        let look = (weapon, self.yaw, self.pitch);
+        if let Some(weapon) = self.shots.watch(now, look, &air, &around) {
             println!("learned how weapon {weapon} shoots: {:?}", self.shots.of(weapon));
         }
     }
