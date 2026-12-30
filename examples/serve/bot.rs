@@ -3,13 +3,17 @@
 //!
 //! While nobody is in sight it fetches whatever helps most for the time it takes to walk there.
 //!
+//! How its weapons shoot it learns by itself, see [`Shots`], and aims where somebody will be when the
+//! shot gets there.
+//!
 //! Somebody else can decide what it is after, see [`Want`]. How it walks and aims stays its own.
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
 };
 
+use crate::shots::Shots;
 use bevy::prelude::*;
 use seismon::{
     common::net::{ButtonFlags, ClientCmd, QAngles},
@@ -36,6 +40,17 @@ const NOTICE: f32 = 0.3;
 const TURN: f32 = 360.;
 /// How far it aims off, in degrees.
 const MISS: f32 = 6.;
+/// From what somebody did in the last so many seconds it takes how they go on, and for how long it
+/// has to see them for that.
+const PACE: f32 = 0.2;
+const PACE_FROM: f32 = 0.1;
+/// Shots that hurt at least so far from where they end are aimed at the ground.
+const BLAST: f32 = 60.;
+/// How things that are shot move: flying, or bouncing (`MOVETYPE_FLYMISSILE`, `MOVETYPE_BOUNCE`).
+const SHOT: [f32; 2] = [9., 10.];
+/// For how long after shooting it watches its shots, in seconds.
+const WATCHES: f32 = 5.;
+
 /// How far to either side it sees, in degrees.
 const SIGHT: f32 = 55.;
 
@@ -277,10 +292,6 @@ fn yaw(from: Vec3, to: Vec3) -> f32 {
     (to.y - from.y).atan2(to.x - from.x).to_degrees()
 }
 
-fn pitch(from: Vec3, to: Vec3) -> f32 {
-    -(to.z - from.z).atan2((to - from).truncate().length()).to_degrees()
-}
-
 /// The smallest turn from one direction to another.
 fn turn(from: f32, to: f32) -> f32 {
     (to - from + 180.).rem_euclid(360.) - 180.
@@ -408,6 +419,14 @@ pub struct Bot {
     off: (f32, f32),
     side: f32,
     dice: Dice,
+    /// How its weapons shoot.
+    pub shots: Shots,
+    /// When it shot last.
+    shot: f32,
+    /// How the others were at the last tick.
+    others: Vec<(u16, f32)>,
+    /// Where the one in sight was in the last moments, and when.
+    trail: VecDeque<(f32, Vec3)>,
 }
 
 impl Bot {
@@ -443,6 +462,10 @@ impl Bot {
             off: (0., 0.),
             side: 1.,
             dice: Dice(seed | 1),
+            shots: Shots::default(),
+            shot: f32::NEG_INFINITY,
+            others: Vec::new(),
+            trail: VecDeque::new(),
         })
     }
 
@@ -601,7 +624,37 @@ impl Bot {
             return Some(self.cmd(dt, 0., 0., false, (now * 4.) as i32 % 2 == 0, 0));
         }
         let foe = self.look(world, slots, &me, now, dt);
+        self.watch_shots(world, slots, &me, now);
         Some(self.act(&ServerCtx::new(world), &me, foe.as_ref(), now, dt))
+    }
+
+    /// Learns from its own shots in the air.
+    fn watch_shots(&mut self, world: &mut World, slots: u16, me: &Player, now: f32) {
+        let others = (0..slots).filter(|slot| *slot != self.slot);
+        let others = others.filter_map(|slot| Some((slot, Player::in_slot(world, slot)?)));
+        let others = others.collect::<Vec<_>>();
+        let was = std::mem::take(&mut self.others);
+        self.others = others.iter().map(|(slot, p)| (*slot, p.health + p.armor)).collect();
+        if !(0. ..WATCHES).contains(&(now - self.shot)) {
+            return;
+        }
+        let hurt = others
+            .iter()
+            .filter(|(slot, p)| was.iter().any(|(s, had)| s == slot && *had > p.health + p.armor));
+        let hurt = hurt.map(|(_, p)| p.origin).collect::<Vec<_>>();
+        let ctx = ServerCtx::new(world);
+        let Some(mine) = ctx.edicts().get(self.slot + 1) else { return };
+        let edicts = ctx.edicts().iter().map(|(edict, _)| edict).filter(|edict| *edict > slots);
+        let edicts = edicts.collect::<Vec<_>>();
+        let air = edicts.into_iter().filter(|edict| {
+            SHOT.contains(&number(world, *edict, "movetype"))
+                && matches!(parity::edict_field(world, *edict, "owner"), Ok(QcValue::Entity(e)) if e == mine)
+        });
+        let air = air.map(|edict| (edict, vector(world, edict, "origin"))).collect::<Vec<_>>();
+        let look = (me.weapon, self.yaw, self.pitch);
+        if let Some(weapon) = self.shots.watch(now, look, &air, &hurt) {
+            println!("learned how weapon {weapon} shoots: {:?}", self.shots.of(weapon));
+        }
     }
 
     /// Whoever it notices.
@@ -638,13 +691,22 @@ impl Bot {
             (foe.origin, -3. * angles.x, angles.y)
         });
         let foe = foe.map(|(_, foe)| foe);
+        self.trail.retain(|(when, _)| (0. ..=PACE).contains(&(now - when)));
         match foe {
             Some(foe) => {
+                // Nobody runs that far in a tick; it is somebody else, or a teleporter.
+                if self.trail.back().is_some_and(|(_, p)| p.distance(foe.origin) > 60.) {
+                    self.trail.clear();
+                }
+                self.trail.push_back((now, foe.origin));
                 self.seen += dt;
                 self.last = Some((foe.origin, now));
                 self.known = self.last;
             }
-            None => self.seen = 0.,
+            None => {
+                self.seen = 0.;
+                self.trail.clear();
+            }
         }
         foe.filter(|_| self.seen > NOTICE)
     }
@@ -660,7 +722,7 @@ impl Bot {
         let want = self.want.filter(|(_, when)| (0. ..DECIDED).contains(&(now - when)));
         let Some((want, _)) = want else {
             if let Some(foe) = foe {
-                return self.fight(me, foe, dt);
+                return self.fight(ctx, me, foe, now, dt);
             }
             if self.path.is_empty() && self.seen == 0. {
                 self.plan(me, now);
@@ -671,37 +733,65 @@ impl Bot {
         if let Some(foe) = foe
             && matches!(want, Want::Fight | Want::Look)
         {
-            return self.fight(me, foe, dt);
+            return self.fight(ctx, me, foe, now, dt);
         }
         if self.path.is_empty() || self.path_for != Some(want) {
             self.plan_for(me, ctx, now, want);
         }
         // It shoots while it goes, if somebody is before it.
         let Some(foe) = foe else { return self.walk(me, now, dt) };
-        let (attack, impulse, _) = self.aim(me, foe, dt);
+        let (attack, impulse, _) = self.aim(ctx, me, foe, now, dt);
         let (fwd, side, jump) = self.steps(me, now, dt);
         self.cmd(dt, fwd, side, attack, jump, impulse)
     }
 
     /// Aims, and returns whether to shoot, the weapon to change to and how to move for it.
-    fn aim(&mut self, me: &Player, foe: &Player, dt: f32) -> (bool, u32, f32) {
+    fn aim(
+        &mut self,
+        ctx: &ServerCtx,
+        me: &Player,
+        foe: &Player,
+        now: f32,
+        dt: f32,
+    ) -> (bool, u32, f32) {
         if self.dice.now(3., dt) {
             self.off = (self.dice.bell(MISS), self.dice.bell(MISS / 2.));
         }
-        let aim = foe.origin + Vec3::Z * 6.;
-        let far = me.eyes.distance(aim);
-        let on = self.turn_to(yaw(me.eyes, aim) + self.off.0, pitch(me.eyes, aim) + self.off.1, dt);
+        let far = me.eyes.distance(foe.origin);
         let (impulse, bit) = Self::choose(me, far);
         let ready = me.weapon == bit;
+        // How they go on, but not through a wall.
+        let pace = match (self.trail.front(), self.trail.back()) {
+            (Some((from, a)), Some((to, b))) if to - from >= PACE_FROM => (*b - *a) / (to - from),
+            _ => Vec3::ZERO,
+        };
+        let blast = self.shots.of(bit).is_some_and(|shot| shot.reach > BLAST);
+        let high = if blast && me.origin.z > foe.origin.z - 8. { HULL.0.z } else { 6. };
+        let there = |t: f32| {
+            let to = foe.origin + pace.with_z(0.) * t;
+            trace(ctx, foe.origin, to, false).end + Vec3::Z * high
+        };
+        let (pitch, yaw, _) = self.shots.aim(bit, me.eyes, there);
+        let on = self.turn_to(yaw + self.off.0, pitch + self.off.1, dt);
+        if on && ready {
+            self.shot = now;
+        }
         let fwd = if far > 400. || bit == 4096 { RUN } else { 0. };
         (on && ready, if ready { 0 } else { impulse }, fwd)
     }
 
-    fn fight(&mut self, me: &Player, foe: &Player, dt: f32) -> ClientCmd {
+    fn fight(
+        &mut self,
+        ctx: &ServerCtx,
+        me: &Player,
+        foe: &Player,
+        now: f32,
+        dt: f32,
+    ) -> ClientCmd {
         if self.dice.now(0.8, dt) {
             self.side = -self.side;
         }
-        let (attack, impulse, fwd) = self.aim(me, foe, dt);
+        let (attack, impulse, fwd) = self.aim(ctx, me, foe, now, dt);
         self.path.clear();
         self.cmd(dt, fwd, RUN * self.side, attack, false, impulse)
     }

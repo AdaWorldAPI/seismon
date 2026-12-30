@@ -16,6 +16,7 @@
 //! game.
 
 mod bot;
+mod shots;
 mod tell;
 
 use std::{
@@ -58,12 +59,22 @@ struct Figure {
     called: bool,
     signed_on: bool,
     bot: Option<bot::Bot>,
+    /// What it learned of its weapons in the levels before.
+    shots: shots::Shots,
 }
 
 impl Figure {
     fn new(client_id: usize, name: &'static str) -> Self {
         let decoder = ServerCmdDecoder::new(&NETQUAKE);
-        Self { client_id, name, decoder, called: false, signed_on: false, bot: None }
+        Self {
+            client_id,
+            name,
+            decoder,
+            called: false,
+            signed_on: false,
+            bot: None,
+            shots: Default::default(),
+        }
     }
 
     fn send(&self, server: &mut HeadlessServer, cmd: ClientCmd) {
@@ -84,7 +95,9 @@ impl Figure {
             let ServerCmd::SignOnStage { stage } = cmd else { continue };
             self.signed_on = stage == SignOnStage::Done;
             // Another level, or the same one again.
-            self.bot = None;
+            if let Some(bot) = self.bot.take() {
+                self.shots = bot.shots;
+            }
             let name = format!("name \"{}\"", self.name);
             let cmds: &[&str] = match stage {
                 SignOnStage::Prespawn => &["prespawn"],
@@ -157,6 +170,9 @@ fn main() {
             if figure.bot.is_none() {
                 let start = Instant::now();
                 figure.bot = bot::Bot::new(world, slot, (seed << 32) + 2 * tick + n as u64);
+                if let Some(bot) = &mut figure.bot {
+                    bot.shots = figure.shots.clone();
+                }
                 let knows = figure.bot.as_ref().map_or(0, bot::Bot::knows);
                 println!("{} looked around in {:?}: {knows} spots", figure.name, start.elapsed());
                 // What it knows of the level is of the one before.
