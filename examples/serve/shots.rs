@@ -179,7 +179,7 @@ impl Shots {
         let weapon = flight.weapon?;
         let (left, falls) = flight.curve()?;
         let shot = self.known.entry(weapon).or_default();
-        shot.seen += 1;
+        shot.seen = shot.seen.saturating_add(1);
         let part = 1. / (shot.seen as f32).min(COUNTS);
         shot.ahead += part * (left.dot(flight.look.0) - shot.ahead);
         shot.up += part * (left.dot(flight.look.1) - shot.up);
@@ -294,6 +294,15 @@ mod tests {
         }
         let all = known.all().map(|(weapon, shot)| (weapon, shot.seen)).collect::<Vec<_>>();
         assert_eq!(all, [(ROCKET, 3)]);
+        // Nobody watched so many, but it has to go on.
+        let mut known = Shots::default();
+        known.hear(ROCKET, shot(900., u32::MAX));
+        for tick in 0..20 {
+            let t = tick as f32 * TICK;
+            known.watch(t, (Some(ROCKET), 0., 0.), &[(100, Vec3::X * 1000. * t)], &[]);
+        }
+        let shot = known.of(ROCKET).unwrap();
+        assert!(shot.seen == u32::MAX && close(shot.ahead, 905., 1.), "{shot:?}");
     }
 
     #[test]
