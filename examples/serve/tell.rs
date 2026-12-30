@@ -22,6 +22,15 @@
 //! Whoever listens can decide what it does until the next such line, with a line of their own:
 //! `{"want":1}` to fight, `2` to get away, `3` to `6` to fetch one of these four, `7` to look for
 //! somebody, and `0` to leave it to the player.
+//!
+//! The same line has what the computer player learned of its weapons, by their item bits:
+//!
+//! ```text
+//! "shots":{"32":{"ahead":1000.0,"up":0.0,"falls":0.0,"reach":150.0,"seen":12}}
+//! ```
+//!
+//! Whoever listens can keep that, and send it back another time in a line like
+//! `{"shots":{"32":{…}}}`. See [`Shot`] for what it means.
 
 use std::{
     fmt::Write as _,
@@ -32,13 +41,16 @@ use std::{
 
 use bevy::prelude::*;
 
-use crate::bot::{Player, Pose, Situation};
+use crate::{
+    bot::{Player, Pose, Situation},
+    shots::{Shot, Shots},
+};
 
 /// More than this many can't listen at once.
 const MOST: usize = 8;
 
 /// The longest line that somebody who listens may send.
-const LONGEST: usize = 256;
+const LONGEST: usize = 2048;
 
 struct Listener {
     stream: TcpStream,
@@ -47,8 +59,9 @@ struct Listener {
 }
 
 impl Listener {
-    /// The last number that was decided on. An error if they are gone or say something else.
-    fn want(&mut self) -> io::Result<Option<u64>> {
+    /// The last number that was decided on, and in `shots` what they know of weapons. An error if
+    /// they are gone or say something else.
+    fn want(&mut self, shots: &mut Shots) -> io::Result<Option<u64>> {
         let mut bytes = [0; LONGEST];
         match self.stream.read(&mut bytes) {
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
@@ -60,7 +73,20 @@ impl Listener {
         while let Some(end) = self.said.iter().position(|b| *b == b'\n') {
             let line = self.said.drain(..=end).collect::<Vec<_>>();
             let line = serde_json::from_slice::<serde_json::Value>(&line)?;
-            want = Some(line["want"].as_u64().ok_or(ErrorKind::InvalidData)?);
+            let Some(theirs) = line["shots"].as_object() else {
+                want = Some(line["want"].as_u64().ok_or(ErrorKind::InvalidData)?);
+                continue;
+            };
+            for (weapon, shot) in theirs {
+                let weapon = weapon.parse().map_err(|_| ErrorKind::InvalidData)?;
+                let of = |name: &str| shot[name].as_f64().map(|v| v as f32);
+                let known =
+                    (of("ahead"), of("up"), of("falls"), of("reach"), shot["seen"].as_u64());
+                let (Some(ahead), Some(up), Some(falls), Some(reach), Some(seen)) = known else {
+                    return Err(ErrorKind::InvalidData.into());
+                };
+                shots.hear(weapon, Shot { ahead, up, falls, reach, seen: seen as u32 });
+            }
         }
         if self.said.len() > LONGEST { Err(ErrorKind::InvalidData.into()) } else { Ok(want) }
     }
@@ -100,22 +126,24 @@ impl Teller {
         slots: u16,
         time: Duration,
         situations: [Option<Situation>; 2],
+        shots: &Shots,
     ) {
         self.let_in();
         if self.listening.is_empty() {
             return;
         }
         let players = (0..slots).filter_map(|slot| Player::in_slot(world, slot));
-        let line = line(time.as_secs_f32(), players, situations);
+        let line = line(time.as_secs_f32(), players, situations, shots);
         self.listening.retain_mut(|to| to.stream.write_all(line.as_bytes()).is_ok());
     }
 
-    /// What somebody who listens decided since the last time, waiting up to `patience` for it.
-    pub fn want(&mut self, patience: Duration) -> Option<u64> {
+    /// What somebody who listens decided since the last time, waiting up to `patience` for it. What
+    /// they know of weapons goes to `shots`.
+    pub fn want(&mut self, patience: Duration, shots: &mut Shots) -> Option<u64> {
         let start = Instant::now();
         loop {
             let mut want = None;
-            self.listening.retain_mut(|from| match from.want() {
+            self.listening.retain_mut(|from| match from.want(shots) {
                 Ok(said) => {
                     want = said.or(want);
                     true
@@ -135,7 +163,12 @@ impl Teller {
     }
 }
 
-fn line(time: f32, players: impl Iterator<Item = Player>, of: [Option<Situation>; 2]) -> String {
+fn line(
+    time: f32,
+    players: impl Iterator<Item = Player>,
+    of: [Option<Situation>; 2],
+    shots: &Shots,
+) -> String {
     let or_null = |v: Option<f32>| v.map_or("null".into(), |v| format!("{v:.2}"));
     let mut line = format!("{{\"time\":{time},\"players\":[");
     for (n, p) in players.enumerate() {
@@ -147,6 +180,13 @@ fn line(time: f32, players: impl Iterator<Item = Player>, of: [Option<Situation>
         );
     }
     line.push(']');
+    if of.iter().any(Option::is_some) {
+        let all = shots.all().map(|(weapon, Shot { ahead, up, falls, reach, seen })| {
+            let flies = format!("\"ahead\":{ahead:.1},\"up\":{up:.1},\"falls\":{falls:.1}");
+            format!("\"{weapon}\":{{{flies},\"reach\":{reach:.1},\"seen\":{seen}}}")
+        });
+        let _ = write!(line, ",\"shots\":{{{}}}", all.collect::<Vec<_>>().join(","));
+    }
     for (whose, situation) in ["first", "second"].into_iter().zip(of) {
         let Some(Situation { at, foe, sees, lost, armed, ways }) = situation else { continue };
         let place = |p: Vec3| format!("{:.0},{:.0},{:.0}", p.x, p.y, p.z);

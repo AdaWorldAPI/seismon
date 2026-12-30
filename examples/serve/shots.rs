@@ -26,6 +26,9 @@ const FAR: f32 = 200.;
 /// For so long at most somebody goes on as they do, in seconds.
 const GOES_ON: f32 = 1.;
 
+/// The fastest that is believed if somebody else says so.
+const BELIEVED: f32 = 10_000.;
+
 /// What is known of a weapon's shots.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Shot {
@@ -96,6 +99,21 @@ impl Shots {
     /// What is known of the shots of this weapon.
     pub fn of(&self, weapon: u32) -> Option<&Shot> {
         self.known.get(&weapon)
+    }
+
+    /// All that is known, by the item bit of the weapon.
+    pub fn all(&self) -> impl Iterator<Item = (u32, &Shot)> {
+        self.known.iter().map(|(weapon, shot)| (*weapon, shot))
+    }
+
+    /// Takes what somebody else knows of a weapon, if they watched more of its shots. What can't be
+    /// is left out.
+    pub fn hear(&mut self, weapon: u32, shot: Shot) {
+        let sane = [shot.ahead, shot.up, shot.falls].iter().all(|v| v.abs() < BELIEVED)
+            && (0. ..=FAR).contains(&shot.reach);
+        if sane && shot.seen > self.known.get(&weapon).map_or(0, |known| known.seen) {
+            self.known.insert(weapon, shot);
+        }
     }
 
     /// Watches the shots in the air: each by its number, and where it is. `weapon`, `yaw` and
@@ -249,6 +267,22 @@ mod tests {
         known.watch(1., (ROCKET, 0., 0.), &[(101, Vec3::X)], &[]);
         known.watch(2., (ROCKET, 0., 0.), &[], &[]);
         assert_eq!(known.of(ROCKET), None);
+    }
+
+    #[test]
+    fn what_somebody_else_knows_better_is_taken() {
+        let shot = |ahead, seen| Shot { ahead, seen, ..default() };
+        let mut known = watched(ROCKET, (1000., 0., 0.), 2);
+        for (heard, ahead) in [(shot(900., 2), 1000.), (shot(900., 3), 900.)] {
+            known.hear(ROCKET, heard);
+            assert!(close(known.of(ROCKET).unwrap().ahead, ahead, 1.));
+        }
+        for bad in [shot(f32::NAN, 9), shot(1e6, 9), Shot { reach: -1., ..shot(1., 9) }] {
+            known.hear(ROCKET, bad);
+            known.hear(GRENADE, bad);
+        }
+        let all = known.all().map(|(weapon, shot)| (weapon, shot.seen)).collect::<Vec<_>>();
+        assert_eq!(all, [(ROCKET, 3)]);
     }
 
     #[test]
