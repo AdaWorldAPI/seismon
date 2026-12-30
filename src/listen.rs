@@ -260,7 +260,12 @@ fn shutdown_on_remote_connect(
 ) {
     // If we connect to a remote server, i.e. `NewConnection::Server` with a `QSocket`,
     // shut down the listen server session.
-    if new_connections.read().any(|conn| matches!(conn, NewConnection::Server(Some(_), _))) {
+    let is_remote = |conn: &NewConnection| match conn {
+        NewConnection::Server(socket, _) => socket.is_some(),
+        NewConnection::Line(_) => true,
+        NewConnection::Demo(_) => false,
+    };
+    if new_connections.read().any(is_remote) {
         let mut servers = clients.iter().map(|host| host.0).collect::<Vec<_>>();
         servers.sort_unstable();
         servers.dedup();

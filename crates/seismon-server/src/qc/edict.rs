@@ -29,6 +29,8 @@ enum Slot {
 #[derive(Resource, Debug)]
 pub struct EdictTable {
     slots: Vec<Slot>,
+    /// How many slots are reserved for clients.
+    clients: usize,
     /// Slots which have been freed or overwritten since the last call to
     /// [`EdictTable::take_recycled`]. Any per-client networking state for these is stale.
     recycled: Vec<u16>,
@@ -44,7 +46,7 @@ impl EdictTable {
             .take(MAX_ENTITIES)
             .collect();
 
-        Self { slots, recycled: Vec::new(), freed: Default::default() }
+        Self { slots, clients: num_players, recycled: Vec::new(), freed: Default::default() }
     }
 
     /// The entity with edict number `edict`, if it is allocated.
@@ -75,9 +77,11 @@ impl EdictTable {
         slot.try_into().ok()
     }
 
-    /// Finds the first slot reserved for a client.
-    pub fn reserved_slot(&self) -> Option<u16> {
-        self.slots.iter().position(|slot| *slot == Slot::Reserved).map(|slot| slot as u16)
+    /// The edict number reserved for the client in client slot `client`, or `None` if there is no
+    /// such client or it has an entity already.
+    pub fn reserved_slot(&self, client: usize) -> Option<u16> {
+        let edict = client.checked_add(1)?;
+        (*self.slots.get(edict)? == Slot::Reserved).then_some(edict as u16)
     }
 
     /// Puts `entity` in slot `edict`, which should come from [`EdictTable::vacant_slot`] or
@@ -95,7 +99,8 @@ impl EdictTable {
         *slot = Slot::Occupied(entity);
     }
 
-    /// Frees slot `edict`. Does nothing if it is already free.
+    /// Frees slot `edict`. Does nothing if it is already free. A client's slot stays reserved, for
+    /// whoever connects next.
     pub fn free(&mut self, edict: u16) {
         debug_assert_ne!(edict, 0, "worldspawn's slot can't be freed");
 
@@ -108,7 +113,8 @@ impl EdictTable {
         };
 
         self.freed.insert(entity, edict);
-        *slot = Slot::Vacant;
+        let reserved = (1..=self.clients).contains(&(edict as usize));
+        *slot = if reserved { Slot::Reserved } else { Slot::Vacant };
         self.recycled.push(edict);
     }
 
@@ -181,10 +187,12 @@ mod tests {
         assert_eq!(table.take_recycled().collect::<Vec<_>>(), [3]);
 
         // Reserved slots are used for clients.
-        let client = table.reserved_slot().unwrap();
+        let client = table.reserved_slot(0).unwrap();
         assert_eq!(client, 1);
         table.occupy(client, entity(12));
-        assert_eq!(table.reserved_slot(), Some(2));
+        assert_eq!(table.reserved_slot(0), None);
+        assert_eq!(table.reserved_slot(1), Some(2));
+        assert_eq!(table.reserved_slot(2), None);
 
         assert_eq!(
             table.iter().collect::<Vec<_>>(),
@@ -193,6 +201,11 @@ mod tests {
         assert_eq!(table.range(2..).collect::<Vec<_>>(), [(4, entity(11))]);
         assert_eq!(table.get(3), None);
         assert_eq!(table.get(2), None);
+
+        // They are never used for anything else, also once the client has left.
+        table.free(client);
+        assert_eq!(table.vacant_slot(MAX), Some(3));
+        assert_eq!(table.reserved_slot(0), Some(1));
     }
 
     /// Like `ED_Alloc`, allocation fails once every edict the protocol can address is taken.

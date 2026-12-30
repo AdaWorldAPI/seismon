@@ -31,6 +31,10 @@ sha2.workspace = true
 qcvm-defs-csqc.workspace = true
 qcvm-defs-quake1.workspace = true
 
+# Native code can't be generated on the web.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+bevy_qcvm_scripting = { workspace = true, features = ["jit"] }
+
 [features]
 # See the root crate's features. The `perf_*!` macros check these features in the crate that
 # calls them, so every crate that uses them has (and forwards) both.

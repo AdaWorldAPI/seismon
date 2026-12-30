@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Seismon</title>
+<style>
+html, body, #box { margin: 0; height: 100%; background: #000; color: #ddd; font: 18px/1.5 sans-serif }
+canvas { display: block }
+#front { position: fixed; inset: 0; display: grid; place-content: center; gap: 1em; text-align: center; background: #000 }
+button { font: inherit; padding: .6em 2em; cursor: pointer }
+</style>
+<div id="box"><canvas id="game"></canvas></div>
+<div id="front">
+<button id="play">Play</button>
+<div id="says">W A S D to walk, the mouse to look and shoot, space to jump. Click into the picture to catch the mouse, Esc lets go of it.</div>
+</div>
+<script type="module">
+const [front, play, says] = ['front', 'play', 'says'].map((id) => document.getElementById(id));
+// `#key` in the address joins the server that the page came from. It isn't sent when loading the page.
+const asked = new URLSearchParams(location.search), key = location.hash.slice(1);
+if (key && !asked.has('connect') && !asked.has('map')) {
+  asked.set('connect', `${location.protocol.replace('http', 'ws')}//${location.host}/${key}`);
+  if (!asked.has('name')) asked.set('name', 'Player');
+  history.replaceState(null, '', `?${asked}`);
+}
+const fail = (text) => { front.hidden = false; front.style.display = ''; says.textContent = text; play.hidden = true; };
+if (!navigator.gpu) fail('This needs WebGPU, e.g. a current Chrome or Edge.');
+// Only a click lets a page play sounds and hold the mouse.
+play.onclick = async () => {
+  play.disabled = true; says.textContent = 'Loading…';
+  try {
+    if (!await navigator.gpu.requestAdapter()) return fail('WebGPU found no graphics card.');
+    const { default: init } = await import('./seismon.js');
+    front.style.display = 'none';
+    // The first click counts for a few seconds only, and loading can take longer.
+    const game = document.getElementById('game');
+    game.addEventListener('click', () => document.pointerLockElement || game.requestPointerLock());
+    await init();
+  } catch (e) {
+    // How the program says that it runs from now on.
+    if (!String(e).includes('control flow')) { fail(`It ended: ${e}`); throw e; }
+  } finally {
+    // The program has read it. Loading the page again shouldn't send the key.
+    if (key) history.replaceState(null, '', `${location.pathname}#${key}`);
+  }
+};
+</script>
+</html>

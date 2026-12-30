@@ -485,6 +485,15 @@ where
                     .after(SendInputSystems),
             )
             .add_systems(
+                PreUpdate,
+                systems::process_line
+                    .run_if(
+                        resource_exists::<net::line::Line>.and_then(resource_exists::<Connection>),
+                    )
+                    // Send this frame's move this frame.
+                    .after(SendInputSystems),
+            )
+            .add_systems(
                 Update,
                 (
                     systems::frame::parse_server_message
@@ -977,6 +986,8 @@ pub struct Connection {
 pub enum NewConnection {
     Demo(Handle<Demo>),
     Server(Option<Box<QSocket>>, ConnectionStage),
+    /// A server on another machine.
+    Line(net::line::Line),
 }
 
 impl NewConnection {
@@ -1009,6 +1020,10 @@ impl From<&NewConnection> for Connection {
                 connected: false,
                 stuff_text: default(),
             },
+            NewConnection::Line(_) => Connection::from(&NewConnection::Server(
+                None,
+                ConnectionStage::SignOn(SignOnStage::Prespawn),
+            )),
             NewConnection::Demo(demo) => Connection {
                 target: ConnectionTarget::Demo {
                     server: demo.clone().into(),
@@ -1665,6 +1680,58 @@ mod systems {
         Ok(())
     }
 
+    /// Passes messages between the game and a server on another machine.
+    pub fn process_line(
+        mut commands: Commands,
+        state: Res<Connection>,
+        line: Res<net::line::Line>,
+        mut from_server: ResMut<Messages<ServerMessage>>,
+        mut from_game: MessageReader<ClientMessage>,
+    ) {
+        let ConnectionTarget::Server { decoder, .. } = &state.target else { return };
+
+        let protocol = decoder.protocol();
+        for message in from_game.read() {
+            let packet = match &message.payload {
+                ClientPayload::Structured(cmds) => {
+                    let mut packet = Vec::new();
+                    for cmd in cmds.iter() {
+                        if let Err(e) = protocol.encode_client_cmd(cmd, &mut packet) {
+                            warn_once!("Dropping client command: {e}");
+                        }
+                    }
+                    packet
+                }
+                ClientPayload::Encoded(packet) => packet.to_vec(),
+            };
+            line.send(packet);
+        }
+
+        loop {
+            match line.recv() {
+                // A level starts. The rest of the messages are for the new connection.
+                Ok(message) if message.is_empty() => {
+                    from_server.clear();
+                    commands.write_message(NewConnection::Line(line.clone()));
+                    return;
+                }
+                Ok(message) => {
+                    from_server.write(ServerMessage {
+                        client_id: net::LOCAL_CLIENT_ID,
+                        kind: MessageKind::Reliable,
+                        payload: ServerPayload::Encoded(message.into()),
+                    });
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    error!("The connection to the server is gone");
+                    commands.write_message(Disconnect);
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn wait_for_load(
         mut commands: Commands,
         mut conn: ResMut<Connection>,
@@ -1725,6 +1792,7 @@ mod systems {
 
         commands.remove_resource::<Connection>();
         commands.remove_resource::<QSocket>();
+        commands.remove_resource::<net::line::Line>();
         commands.set_state_if_different(ClientGameState::Disconnected);
 
         // don't allow game focus when disconnected
@@ -1739,6 +1807,9 @@ mod systems {
 
         if new_connection.socket().is_some() {
             todo!("Need to remove connection from the command and put it here");
+        }
+        if let NewConnection::Line(line) = new_connection {
+            commands.insert_resource(line.clone());
         }
 
         // TODO: The server should be able to communicate this to the client, but the
